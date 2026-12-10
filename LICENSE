@@ -1,0 +1,94 @@
+# Matrix Units Proprietary Software License v1.0 (Matrix-Units-v1 LICENSE)
+
+Copyright © 2026 449-OG. All rights reserved.
+
+IMPORTANT: READ CAREFULLY. By installing, copying, accessing, or otherwise using the Software, You agree to be bound by this License. If You do not agree, do not use the Software.
+
+## 1. Definitions
+
+**"Licensor"** means 448-OG.
+
+**"You"** means the individual or legal entity exercising rights under this License.
+
+**"Software"** means the computer program, in object code or executable form, together with any associated documentation, updates, patches, and modifications supplied by Licensor under this License.
+
+**"Source Code"** means the human-readable form of the Software, including comments, build scripts, and associated materials, and any form from which the Software may be derived or modified.
+
+**"Commercial Service"** means making the Software, or any functionality of it, available to third parties over a computer network as a hosted, managed, cloud, SaaS, PaaS, or similar service, whether or not recipients receive a copy of the Software.
+
+**"Authorized Purpose"** means Your internal use of the Software for Your own personal or business purposes, in accordance with the documentation and this License.
+
+## 2. Ownership
+
+The Software is licensed, not sold. Licensor and its licensors retain all right, title, and interest in and to the Software, including all copyrights, patents, trade secrets, and other intellectual property rights. No rights are granted except those expressly stated in this License. Any rights not expressly granted are reserved.
+
+## 3. License Grant
+
+Subject to Your compliance with this License, Licensor grants You a limited, non-exclusive, non-transferable, non-sublicensable, revocable license to install and use the Software in object code form solely for the Authorized Purpose [for the number of users/devices/instances stated in Your order or agreement, if any].
+
+## 4. No Source Code
+
+Licensor is under no obligation to provide, disclose, or make available the Source Code. Nothing in this License grants You any right to access or receive the Source Code. Any Source Code that may be disclosed to You, whether intentionally or inadvertently, remains Licensor's confidential information and is subject to this License.
+
+## 5. Restrictions
+
+Except as expressly permitted by this License or by applicable law that cannot be waived by contract, You may not, and may not permit any third party to:
+
+- copy, reproduce, or duplicate the Software, other than one reasonable backup copy and copies necessary for authorized installation;
+- modify, adapt, translate, or create derivative works of the Software;
+- reverse engineer, decompile, disassemble, or otherwise attempt to derive the Source Code, algorithms, or underlying structure of the Software;
+- distribute, sell, resell, sublicense, rent, lease, lend, transfer, publish, or otherwise make the Software available to any third party;
+- provide the Software, or any of its functionality, as a Commercial Service, or use it to provide services to third parties, including as a service bureau or timesharing arrangement;
+- circumvent, disable, or tamper with any license key, access control, usage limit, or other technical protection measure;
+- use the Software to build a competing product or service, or to benchmark it for public disclosure without Licensor's prior written consent;
+- use the Software to train, fine-tune, or develop machine learning models, or to extract data or functionality at scale by automated means;
+- use the Software in violation of any applicable law;
+- represent the Software as Your own work, or remove, obscure, or alter any copyright, proprietary, or other notices.
+
+## 6. Confidentiality
+
+You agree to keep the Software, its non-public documentation, and any non-public technical information about it confidential, to protect it with at least the same degree of care You use for Your own confidential information (and no less than reasonable care), and not to disclose it to any third party without Licensor's prior written consent.
+
+## 7. Updates and Support
+
+Licensor may, but is not obligated to, provide updates, upgrades, or support. Unless accompanied by a separate license, any update is governed by this License. Licensor may modify, suspend, or discontinue the Software or any feature at any time.
+
+## 8. Feedback
+
+If You provide suggestions, ideas, or feedback about the Software, You grant Licensor a perpetual, irrevocable, worldwide, royalty-free, transferable, sublicensable license to use and incorporate that feedback for any purpose without obligation to You.
+
+## 9. Trademarks
+
+This License grants no rights to use the names, trademarks, logos, or branding of Matrix Units except with Licensor's prior written permission.
+
+## 10. Audit
+
+Upon reasonable notice, Licensor may verify Your compliance with this License. You will cooperate and provide reasonable information and access for that purpose.
+
+## 11. Termination
+
+This License is effective until terminated. Any breach of this License immediately and automatically terminates all rights granted to You, without notice. Licensor may also terminate this License at any time upon written notice.
+
+Upon termination, You must immediately cease all use of the Software and permanently delete or destroy all copies in Your possession or control, and certify in writing that You have done so if Licensor requests. Sections 2, 4, 5, 6, 8, 9, and 11 through 16 survive termination.
+
+## 12. Disclaimer of Warranty
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS PROVIDED "AS IS" AND "AS AVAILABLE," WITHOUT WARRANTY OF ANY KIND, EXPRESS, IMPLIED, OR STATUTORY, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT, AND ANY WARRANTY THAT THE SOFTWARE WILL BE UNINTERRUPTED, ERROR-FREE, OR SECURE.
+
+## 13. Limitation of Liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, LICENSOR AND ITS AFFILIATES, LICENSORS, AND CONTRIBUTORS SHALL NOT BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, OR PUNITIVE DAMAGES, OR FOR ANY LOSS OF PROFITS, REVENUE, DATA, OR GOODWILL, ARISING OUT OF OR RELATED TO THIS LICENSE OR THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGES. LICENSOR'S TOTAL AGGREGATE LIABILITY SHALL NOT EXCEED THE AMOUNT YOU PAID FOR THE SOFTWARE IN THE TWELVE (12) MONTHS BEFORE THE CLAIM, OR [US$100,000] IF THE SOFTWARE WAS PROVIDED FREE OF CHARGE.
+
+## 14. Remedies
+
+You acknowledge that a breach of Sections 4, 5, or 6 would cause Licensor irreparable harm for which damages would be an inadequate remedy, and that Licensor is entitled to seek injunctive or other equitable relief without posting bond, in addition to any other remedies available.
+
+## 15. Governing Law and Jurisdiction
+
+This License is governed by the laws of the selected legal jurisdiction by it's author, without regard to its conflict-of-laws rules. The courts of the selected jurisdiction have exclusive jurisdiction over any dispute arising from this License, except that Licensor may seek injunctive relief or enforce its intellectual property rights in any court of competent jurisdiction.
+
+## 16. General
+
+This License is the entire agreement between You and Licensor regarding the Software and supersedes prior understandings on its subject matter, unless You and Licensor have signed a separate written agreement, which will take precedence. If any provision is held unenforceable, the remainder stays in effect. Failure to enforce a provision is not a waiver. You may not assign this License without Licensor's prior written consent; Licensor may assign it freely. Any other license, including for Commercial Service use, must be granted in a separate written agreement signed by Licensor.
+
+Contact: superuser@448.africa for licensing.

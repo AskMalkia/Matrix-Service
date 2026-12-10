@@ -1,0 +1,10 @@
+[package]
+name = "matrix-service"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+description.workspace = true
+publish.workspace = true
+
+[dependencies]
