@@ -27,5 +27,8 @@ rustc-ice-*.txt
 .zed/
 *.gguf
 **/.cache
-*ledger.db
-*ledger.db-wal
+**/matrix-service.db
+**/matrix-service.db-wal
+**/matrix-service.db-tshm
+**/secrets.toml
+**/askmalkia-firebase-adminsdk.json

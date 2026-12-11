@@ -9,3 +9,16 @@ authors = ["448-OG <superuser@448.africa>"]
 license-file = "./LICENSE"
 description = "AskMalkia services"
 publish = false
+
+
+[workspace.dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
+turso = "0.8.4"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+reqwest = {version   = "0.13.5", features = ["json", "__rustls-aws-lc-rs", "rustls"]}
+toml = "1.2.3+spec-1.1.0"
+camino = "1.2.6"
+blocking = "1.7.0"
