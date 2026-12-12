@@ -20,6 +20,28 @@ pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>>
         (),
     )
     .await?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS siws_sessions (
+            token_hash TEXT PRIMARY KEY,
+            address TEXT NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            expires_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_siws_sessions_expires_at
+         ON siws_sessions (expires_at)",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_siws_sessions_address
+         ON siws_sessions (address)",
+        (),
+    )
+    .await?;
     Ok(db)
 }
 
@@ -72,4 +94,70 @@ pub async fn load_target_tokens(
         }
     }
     Ok(tokens)
+}
+
+pub async fn insert_session(
+    db: &Database,
+    token_hash: &str,
+    address: &str,
+    expires_at: i64,
+) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "INSERT INTO siws_sessions (token_hash, address, expires_at)
+         VALUES (?1, ?2, ?3)",
+        params![token_hash, address, expires_at],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn load_session_address(
+    db: &Database,
+    token_hash: &str,
+    now: i64,
+) -> Result<Option<String>, turso::Error> {
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT address FROM siws_sessions
+             WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now],
+        )
+        .await?;
+
+    match rows.next().await? {
+        Some(row) => Ok(row.get::<String>(0).ok()),
+        None => Ok(None),
+    }
+}
+
+pub async fn delete_session(db: &Database, token_hash: &str) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "DELETE FROM siws_sessions WHERE token_hash = ?1",
+        params![token_hash],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_sessions_for_address(db: &Database, address: &str) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "DELETE FROM siws_sessions WHERE address = ?1",
+        params![address],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn purge_expired_sessions(db: &Database, now: i64) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "DELETE FROM siws_sessions WHERE expires_at <= ?1",
+        params![now],
+    )
+    .await?;
+    Ok(())
 }

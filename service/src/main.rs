@@ -1,4 +1,5 @@
 use gcp_auth::CustomServiceAccount;
+use jiff::SignedDuration;
 use reqwest::Client;
 use std::{
     net::{IpAddr, UdpSocket},
@@ -13,12 +14,14 @@ mod config;
 mod db;
 mod fcm;
 mod routes;
+mod siws;
 mod utils;
 
 pub use config::*;
 pub use db::*;
 pub use fcm::*;
 pub use routes::*;
+pub use siws::*;
 pub use utils::*;
 
 #[derive(Clone)]
@@ -27,11 +30,12 @@ pub struct AppState {
     pub http: Client,
     pub auth: Arc<CustomServiceAccount>,
     pub project_id: String,
+    pub siws: siws::Siws,
 }
 
 fn local_ip() -> Option<IpAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
+    socket.connect("9.9.9.9:80").ok()?;
     Some(socket.local_addr().ok()?.ip())
 }
 
@@ -68,6 +72,14 @@ async fn main() {
         http: Client::new(),
         auth: Arc::new(auth),
         project_id: cfg.firebase.project_id,
+        siws: siws::Siws::new(siws::SiwsConfig {
+            domain: matrix_common::Utils::get_domain(cfg!(debug_assertions)).to_string(),
+            uri: matrix_common::Utils::get_uri(cfg!(debug_assertions)).to_string(),
+            statement: "Sign in to AskMalkia".into(),
+            chain_id: "mainnet".into(),
+            challenge_ttl: SignedDuration::from_secs(300),
+            session_ttl: SignedDuration::from_hours(24),
+        }),
     };
 
     println!("Configuration:");

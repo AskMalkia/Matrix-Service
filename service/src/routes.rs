@@ -1,14 +1,18 @@
-use crate::{AppState, db, fcm};
+use crate::{AppState, db, fcm, siws};
 use axum::{
     Json, Router,
     extract::State,
     http::StatusCode,
     response::IntoResponse,
-    routing::{MethodRouter, get, post},
+    routing::{MethodRouter, get, get_service, post},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use std::path::Path;
+use tower_http::services::{ServeDir, ServeFile};
 use tracing::error;
+
+const FAVICON_PATH: &str = "static/favicon.ico";
+const STATIC_DIR: &str = "static";
 
 pub struct Routes<S = ()> {
     router: Router<S>,
@@ -31,6 +35,15 @@ impl<S: Clone + Send + Sync + 'static> Routes<S> {
     ) -> Self {
         self.table.push((methods, path));
         self.router = self.router.route(path, handler);
+        self
+    }
+
+    pub fn static_file(self, path: &'static str, file_path: impl AsRef<Path>) -> Self {
+        self.route("GET", path, get_service(ServeFile::new(file_path)))
+    }
+
+    pub fn static_dir_fallback(mut self, dir_path: impl AsRef<Path>) -> Self {
+        self.router = self.router.fallback_service(ServeDir::new(dir_path));
         self
     }
 
@@ -73,13 +86,17 @@ pub struct SendNotificationResponse {
 
 pub fn router() -> Routes<AppState> {
     Routes::new()
+        .static_file("/favicon.ico", FAVICON_PATH)
         .route("GET", "/health", get(health))
+        .route("POST", "/auth/challenge", post(siws::challenge))
+        .route("POST", "/auth/verify", post(siws::verify))
         .route(
             "POST, DELETE",
             "/tokens",
             post(register_token).delete(delete_token),
         )
         .route("POST", "/notifications/send", post(send_notification))
+        .static_dir_fallback(STATIC_DIR)
 }
 
 #[derive(Serialize)]
