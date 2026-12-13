@@ -7,6 +7,7 @@ pub struct AppConfig {
     pub bind_addr: Option<String>,
     pub database: DatabaseConfig,
     pub firebase: FirebaseConfig,
+    pub coin_gecko: String,
 }
 
 #[derive(Deserialize)]
