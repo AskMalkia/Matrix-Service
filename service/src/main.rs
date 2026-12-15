@@ -7,14 +7,16 @@ use std::{
 };
 use tokio::task::spawn_blocking;
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{error, info};
 use turso::Database;
 
 mod config;
 mod db;
 mod fcm;
 mod gecko;
+mod jupiter;
 mod routes;
+mod sec;
 mod siws;
 mod utils;
 
@@ -22,7 +24,9 @@ pub use config::*;
 pub use db::*;
 pub use fcm::*;
 pub use gecko::*;
+pub use jupiter::*;
 pub use routes::*;
+pub use sec::*;
 pub use siws::*;
 pub use utils::*;
 
@@ -33,6 +37,8 @@ pub struct AppState {
     pub auth: Arc<CustomServiceAccount>,
     pub project_id: String,
     pub siws: siws::Siws,
+    /// The latest xStocks snapshot, written by the background poller.
+    pub gecko: gecko::GeckoStore,
 }
 
 fn local_ip() -> Option<IpAddr> {
@@ -82,7 +88,41 @@ async fn main() {
             challenge_ttl: SignedDuration::from_secs(300),
             session_ttl: SignedDuration::from_hours(24),
         }),
+        gecko: gecko::GeckoStore::default(),
     };
+
+    // The SEC ticker lists, downloaded once at startup. They change rarely, so
+    // a restart is how they get refreshed.
+    // Loaded into a binding first: a borrow taken in a match scrutinee lives
+    // for the whole match, and the arm below moves the string it borrows.
+    let sec_tickers = sec::SecTickers::load(&state.http, &cfg.sec_user_agent).await;
+
+    match sec_tickers {
+        Ok(sec) => {
+            println!(
+                "   >> SEC tickers: {} companies, {} funds",
+                sec.companies, sec.funds
+            );
+
+            let jup = jupiter::JupiterTokens::new(state.http.clone(), cfg.jupiter_api_key);
+
+            // Background task: CoinGecko -> SEC -> Solana addresses -> Jupiter
+            // -> merge -> the `xstocks` table, every minute. It owns the SEC
+            // lists from here and re-downloads them once a day.
+            let _gecko_task = gecko::spawn_poller(
+                state.http.clone(),
+                cfg.coin_gecko,
+                state.gecko.clone(),
+                state.db.clone(),
+                sec,
+                cfg.sec_user_agent,
+                jup,
+            );
+        }
+        // Without the SEC lists nothing can be filtered, so the pipeline stays
+        // off rather than storing unverified stocks. The API still serves.
+        Err(e) => error!("Could not load the SEC ticker lists, xStocks polling is off: {e}"),
+    }
 
     println!("Configuration:");
     println!("   >> bind address: {bind_addr}");

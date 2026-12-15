@@ -8,6 +8,8 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub firebase: FirebaseConfig,
     pub coin_gecko: String,
+    pub sec_user_agent: String,
+    pub jupiter_api_key: String,
 }
 
 #[derive(Deserialize)]

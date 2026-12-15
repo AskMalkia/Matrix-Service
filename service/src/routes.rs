@@ -1,7 +1,7 @@
 use crate::{AppState, db, fcm, siws};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{MethodRouter, get, get_service, post},
@@ -11,8 +11,15 @@ use std::path::Path;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::error;
 
+use crate::gecko::XStockRecord;
+
 const FAVICON_PATH: &str = "static/favicon.ico";
 const STATIC_DIR: &str = "static";
+
+/// How many stocks `/stocks/top` returns when no limit is given.
+const DEFAULT_TOP_STOCKS: usize = 10;
+/// Upper bound on `?limit=`, so one request cannot ask for the whole table.
+const MAX_TOP_STOCKS: usize = 250;
 
 pub struct Routes<S = ()> {
     router: Router<S>,
@@ -84,10 +91,25 @@ pub struct SendNotificationResponse {
     pub failed: usize,
 }
 
+/// `?limit=` on `/stocks/top`. Absent or out of range falls back to the
+/// default, clamped to `MAX_TOP_STOCKS`.
+#[derive(Deserialize)]
+pub struct TopStocksQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct TopStocksResponse {
+    pub count: usize,
+    /// Largest market cap first.
+    pub stocks: Vec<XStockRecord>,
+}
+
 pub fn router() -> Routes<AppState> {
     Routes::new()
         .static_file("/favicon.ico", FAVICON_PATH)
         .route("GET", "/health", get(health))
+        .route("GET", "/stocks/top", get(top_stocks))
         .route("POST", "/auth/challenge", post(siws::challenge))
         .route("POST", "/auth/verify", post(siws::verify))
         .route(
@@ -110,6 +132,33 @@ async fn health() -> Json<HealthResponse> {
         status: "OK",
         version: env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// The stocks with the largest market cap, read from the `xstocks` table the
+/// poller writes. Defaults to the top 10.
+async fn top_stocks(
+    State(state): State<AppState>,
+    Query(query): Query<TopStocksQuery>,
+) -> impl IntoResponse {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_TOP_STOCKS)
+        .clamp(1, MAX_TOP_STOCKS);
+
+    match db::get_ordered_stocks(&state.db, limit).await {
+        Ok(stocks) => (
+            StatusCode::OK,
+            Json(TopStocksResponse {
+                count: stocks.len(),
+                stocks,
+            }),
+        )
+            .into_response(),
+        Err(e) => {
+            error!("Failed to query the top stocks from the database: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 async fn register_token(
