@@ -4,7 +4,7 @@
 
 This is the server code for Ask Malkia platform combining REST API, stocks fetching and filtering and scoring using System1 LLM (Kev 0.8B).
 
-
+Client code for Seeker can be found at [Ask Malkia Client](https://github.com/AskMalkia/Clients)
 
 ## Gotchas
 
@@ -59,3 +59,4 @@ min_stock_dollar_volume_usd = 10000000   # 0 turns the filter off
 ## LICENCE
 
 Code is licensed under [AGPL-v3](https://www.gnu.org/licenses/agpl-3.0.html)
+
