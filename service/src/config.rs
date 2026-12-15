@@ -9,7 +9,11 @@ pub struct AppConfig {
     pub firebase: FirebaseConfig,
     pub coin_gecko: String,
     pub sec_user_agent: String,
-    pub jupiter_api_key: String,
+    /// Optional: without a key Jupiter is reachable but more tightly rate limited.
+    #[serde(default)]
+    pub jupiter_api_key: Option<String>,
+    pub finnhub_api_key: String,
+    pub kev: KevConfig,
 }
 
 #[derive(Deserialize)]
@@ -21,6 +25,63 @@ pub struct DatabaseConfig {
 pub struct FirebaseConfig {
     pub project_id: String,
     pub service_account_path: String,
+}
+
+/// `[kev]` in secrets.toml. Only `model_path` is required.
+#[derive(Deserialize, Clone)]
+pub struct KevConfig {
+    /// The Kev GGUF file. In debug builds it is resolved from the workspace
+    /// root, like the Firebase service account.
+    pub model_path: String,
+    /// Overrides the calibrated temperature stored in the model file.
+    /// Lower = sharper probabilities. Leave unset for the calibrated value.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Model-format overrides; leave unset to auto-detect.
+    #[serde(default)]
+    pub norm_plus_one: Option<bool>,
+    #[serde(default)]
+    pub ssm_a_is_log: Option<bool>,
+
+    /// How many stocks, by market cap, to classify per run.
+    #[serde(default = "default_top_n")]
+    pub top_n: usize,
+    /// How many days of Finnhub news to read.
+    #[serde(default = "default_news_days")]
+    pub news_days: u32,
+    /// Hard time limit for one run (news + Kev + database), in seconds.
+    #[serde(default = "default_budget_secs")]
+    pub budget_secs: u64,
+    /// p(buy) at or above `buy_threshold + neutral_margin` is a buy, at or
+    /// below `buy_threshold - neutral_margin` a sell, otherwise neutral.
+    #[serde(default = "default_buy_threshold")]
+    pub buy_threshold: f64,
+    #[serde(default = "default_neutral_margin")]
+    pub neutral_margin: f64,
+    /// Run once automatically after Kev has loaded and the poller has stored
+    /// its first xStocks. Otherwise runs only on `POST /signals/run`.
+    #[serde(default)]
+    pub run_on_startup: bool,
+}
+
+fn default_top_n() -> usize {
+    5
+}
+
+fn default_news_days() -> u32 {
+    3
+}
+
+fn default_budget_secs() -> u64 {
+    150
+}
+
+fn default_buy_threshold() -> f64 {
+    0.5
+}
+
+fn default_neutral_margin() -> f64 {
+    0.10
 }
 
 impl AppConfig {

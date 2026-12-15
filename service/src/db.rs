@@ -1,4 +1,8 @@
-use crate::gecko::XStockRecord;
+use crate::{
+    gecko::XStockRecord,
+    kev::{SentimentLabel, TradeAction},
+    signals::StoredSignal,
+};
 use turso::{Builder, Connection, Database, Row, Value, params};
 
 pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>> {
@@ -85,6 +89,52 @@ pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>>
     .await?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_xstocks_address ON xstocks (onchain_address)",
+        (),
+    )
+    .await?;
+    // Kev's buy / sell / neutral calls. History is kept: every run adds rows
+    // under its own run_id. No foreign key to `xstocks`, because the poller
+    // deletes stocks that stop passing its filters.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS xstock_signals (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL,
+            rank INTEGER NOT NULL,
+            coingecko_id TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            onchain_ticker TEXT NOT NULL,
+            onchain_address TEXT NOT NULL,
+            company_name TEXT NOT NULL,
+            action TEXT NOT NULL,
+            p_buy REAL NOT NULL,
+            p_sell REAL NOT NULL,
+            buy_threshold REAL NOT NULL,
+            neutral_margin REAL NOT NULL,
+            temperature REAL NOT NULL,
+            sentiment_score REAL NOT NULL,
+            sentiment_label TEXT NOT NULL,
+            articles_scored INTEGER NOT NULL,
+            price_usd REAL,
+            change_24h_pct REAL,
+            market_cap_usd REAL,
+            headlines TEXT NOT NULL,
+            probabilities TEXT NOT NULL,
+            state TEXT,
+            model TEXT NOT NULL,
+            elapsed_ms INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        )",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_xstock_signals_run ON xstock_signals (run_id)",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_xstock_signals_ticker
+         ON xstock_signals (ticker, run_id)",
         (),
     )
     .await?;
@@ -466,4 +516,172 @@ pub async fn load_xstock_by_address(
         Some(row) => Ok(row_to_record(&row)),
         None => Ok(None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Kev signals
+// ---------------------------------------------------------------------------
+
+const SIGNAL_COLUMNS: &str = "run_id, rank, coingecko_id, ticker, onchain_ticker, onchain_address,
+     company_name, action, p_buy, p_sell, buy_threshold, neutral_margin, temperature,
+     sentiment_score, sentiment_label, articles_scored, price_usd, change_24h_pct,
+     market_cap_usd, headlines, probabilities, state, model, elapsed_ms, created_at";
+
+/// Stores one run's signals in one transaction.
+pub async fn insert_signals(db: &Database, signals: &[StoredSignal]) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute("BEGIN", ()).await?;
+
+    match write_signals(&conn, signals).await {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+async fn write_signals(conn: &Connection, signals: &[StoredSignal]) -> Result<(), turso::Error> {
+    for s in signals {
+        let headlines = serde_json::to_string(&s.headlines).unwrap_or_else(|_| "[]".to_string());
+        let probabilities =
+            serde_json::to_string(&s.probabilities).unwrap_or_else(|_| "[]".to_string());
+
+        conn.execute(
+            "INSERT INTO xstock_signals (
+                 run_id, rank, coingecko_id, ticker, onchain_ticker, onchain_address,
+                 company_name, action, p_buy, p_sell, buy_threshold, neutral_margin,
+                 temperature, sentiment_score, sentiment_label, articles_scored,
+                 price_usd, change_24h_pct, market_cap_usd, headlines, probabilities,
+                 state, model, elapsed_ms, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            params![
+                s.run_id,
+                s.rank,
+                s.coingecko_id.as_str(),
+                s.ticker.as_str(),
+                s.onchain_ticker.as_str(),
+                s.onchain_address.as_str(),
+                s.company_name.as_str(),
+                s.action.as_str(),
+                s.p_buy,
+                s.p_sell,
+                s.buy_threshold,
+                s.neutral_margin,
+                s.temperature,
+                s.sentiment_score,
+                s.sentiment_label.as_str(),
+                s.articles_scored,
+                opt(s.price_usd),
+                opt(s.change_24h_pct),
+                opt(s.market_cap_usd),
+                headlines.as_str(),
+                probabilities.as_str(),
+                opt(s.state.as_deref()),
+                s.model.as_str(),
+                s.elapsed_ms,
+                s.created_at
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn row_to_signal(row: &Row) -> Option<StoredSignal> {
+    Some(StoredSignal {
+        run_id: i64_at(row, 0)?,
+        rank: i64_at(row, 1).unwrap_or_default(),
+        coingecko_id: text_at(row, 2)?,
+        ticker: text_at(row, 3)?,
+        onchain_ticker: text_at(row, 4).unwrap_or_default(),
+        onchain_address: text_at(row, 5).unwrap_or_default(),
+        company_name: text_at(row, 6).unwrap_or_default(),
+        action: text_at(row, 7).as_deref().and_then(TradeAction::parse)?,
+        p_buy: f64_at(row, 8).unwrap_or_default(),
+        p_sell: f64_at(row, 9).unwrap_or_default(),
+        buy_threshold: f64_at(row, 10).unwrap_or_default(),
+        neutral_margin: f64_at(row, 11).unwrap_or_default(),
+        temperature: f64_at(row, 12).unwrap_or_default(),
+        sentiment_score: f64_at(row, 13).unwrap_or_default(),
+        sentiment_label: text_at(row, 14)
+            .as_deref()
+            .and_then(SentimentLabel::parse)
+            .unwrap_or_default(),
+        articles_scored: i64_at(row, 15).unwrap_or_default(),
+        price_usd: f64_at(row, 16),
+        change_24h_pct: f64_at(row, 17),
+        market_cap_usd: f64_at(row, 18),
+        headlines: text_at(row, 19)
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
+        probabilities: text_at(row, 20)
+            .and_then(|j| serde_json::from_str(&j).ok())
+            .unwrap_or_default(),
+        state: text_at(row, 21),
+        model: text_at(row, 22).unwrap_or_default(),
+        elapsed_ms: i64_at(row, 23).unwrap_or_default(),
+        created_at: i64_at(row, 24).unwrap_or_default(),
+    })
+}
+
+async fn collect_signals(mut rows: turso::Rows) -> Result<Vec<StoredSignal>, turso::Error> {
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if let Some(s) = row_to_signal(&row) {
+            out.push(s);
+        }
+    }
+    Ok(out)
+}
+
+/// Every signal of the most recent run, largest market cap first. Empty when
+/// no run has been stored yet.
+pub async fn load_latest_signals(db: &Database) -> Result<Vec<StoredSignal>, turso::Error> {
+    let conn = db.connect()?;
+    let latest = {
+        let mut rows = conn
+            .query("SELECT MAX(run_id) FROM xstock_signals", ())
+            .await?;
+        match rows.next().await? {
+            Some(row) => i64_at(&row, 0),
+            None => None,
+        }
+    };
+    let Some(run_id) = latest else {
+        return Ok(Vec::new());
+    };
+
+    let sql = format!(
+        "SELECT {SIGNAL_COLUMNS} FROM xstock_signals
+         WHERE run_id = ?1
+         ORDER BY rank ASC"
+    );
+    collect_signals(conn.query(&sql, params![run_id]).await?).await
+}
+
+/// The latest `limit` signals for one underlying ticker, newest first.
+/// Matching is case-insensitive.
+pub async fn load_signals_for_ticker(
+    db: &Database,
+    ticker: &str,
+    limit: usize,
+) -> Result<Vec<StoredSignal>, turso::Error> {
+    let conn = db.connect()?;
+    let sql = format!(
+        "SELECT {SIGNAL_COLUMNS} FROM xstock_signals
+         WHERE ticker = ?1 COLLATE NOCASE
+         ORDER BY run_id DESC
+         LIMIT ?2"
+    );
+    collect_signals(
+        conn.query(&sql, params![ticker.trim(), limit as i64])
+            .await?,
+    )
+    .await
 }

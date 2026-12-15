@@ -12,16 +12,20 @@ use turso::Database;
 
 mod config;
 mod db;
+mod errors;
 mod fcm;
 mod gecko;
 mod jupiter;
+mod kev;
 mod routes;
 mod sec;
+mod signals;
 mod siws;
 mod utils;
 
 pub use config::*;
 pub use db::*;
+pub use errors::*;
 pub use fcm::*;
 pub use gecko::*;
 pub use jupiter::*;
@@ -39,6 +43,8 @@ pub struct AppState {
     pub siws: siws::Siws,
     /// The latest xStocks snapshot, written by the background poller.
     pub gecko: gecko::GeckoStore,
+    /// Kev and the news -> buy / sell / neutral runs (steps 6 to 8).
+    pub signals: signals::SignalService,
 }
 
 fn local_ip() -> Option<IpAddr> {
@@ -65,9 +71,11 @@ async fn main() {
     let port = bind_addr.rsplit(':').next().unwrap_or("3000").to_string();
 
     let db = db::init_db(&cfg.database.path).await.unwrap();
-    let service_acc_path = &cfg.firebase.service_account_path;
+    // Owned, not borrowed: it moves into `spawn_blocking` below, which needs
+    // a 'static value (a borrow of `cfg` failed to compile in release builds).
+    let service_acc_path = cfg.firebase.service_account_path.clone();
     #[cfg(debug_assertions)]
-    let service_acc_path = Utils::path_from_workspace(service_acc_path);
+    let service_acc_path = Utils::path_from_workspace(&service_acc_path);
 
     let service_acc_path_display = service_acc_path.to_string();
     let auth = spawn_blocking(move || CustomServiceAccount::from_file(service_acc_path))
@@ -75,9 +83,27 @@ async fn main() {
         .unwrap()
         .unwrap();
 
+    #[cfg(debug_assertions)]
+    let kev_path = Utils::path_from_workspace(&cfg.kev.model_path);
+    #[cfg(not(debug_assertions))]
+    let kev_path = camino::Utf8PathBuf::from(&cfg.kev.model_path);
+
+    let http = Client::new();
+
+    // Kev loads in the background; the server starts serving right away and
+    // `/signals/run` answers 503 until the model is ready.
+    let kev_cfg = cfg.kev.clone();
+    let signals = signals::SignalService::start(
+        cfg.kev,
+        kev_path.clone(),
+        http.clone(),
+        cfg.finnhub_api_key,
+        db.clone(),
+    );
+
     let state = AppState {
         db,
-        http: Client::new(),
+        http,
         auth: Arc::new(auth),
         project_id: cfg.firebase.project_id,
         siws: siws::Siws::new(siws::SiwsConfig {
@@ -89,10 +115,11 @@ async fn main() {
             session_ttl: SignedDuration::from_hours(24),
         }),
         gecko: gecko::GeckoStore::default(),
+        signals,
     };
 
-    // The SEC ticker lists, downloaded once at startup. They change rarely, so
-    // a restart is how they get refreshed.
+    // The SEC ticker lists, downloaded at startup. After that the poller owns
+    // them and re-downloads them once a day.
     // Loaded into a binding first: a borrow taken in a match scrutinee lives
     // for the whole match, and the arm below moves the string it borrows.
     let sec_tickers = sec::SecTickers::load(&state.http, &cfg.sec_user_agent).await;
@@ -132,6 +159,11 @@ async fn main() {
     println!("   >> database: {}", cfg.database.path);
     println!("   >> firebase project: {}", state.project_id);
     println!("   >> service account: {service_acc_path_display}");
+    println!("   >> kev model: {kev_path}");
+    println!(
+        "   >> signals: top {} stocks, {} days of news, {}s budget, run on startup: {}",
+        kev_cfg.top_n, kev_cfg.news_days, kev_cfg.budget_secs, kev_cfg.run_on_startup
+    );
 
     let route_table = routes::router();
     route_table.print();

@@ -175,16 +175,19 @@ impl JupToken {
 
 pub struct JupiterTokens {
     client: Client,
-    api_key: String,
+    api_key: Option<String>,
     spacing: Duration,
 }
 
 impl JupiterTokens {
     /// `api_key` is optional; without one, Jupiter is reachable but slower.
-    pub fn new(client: Client, api_key: String) -> Self {
+    /// An empty or blank key counts as no key.
+    pub fn new(client: Client, api_key: Option<String>) -> Self {
         Self {
             client,
-            api_key,
+            api_key: api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty()),
             spacing: Duration::from_millis(1100),
         }
     }
@@ -192,7 +195,10 @@ impl JupiterTokens {
     async fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, BoxError> {
         let mut req = self.client.get(format!("{BASE_URL}{path}")).query(query);
 
-        req = req.header("x-api-key", self.api_key.as_str());
+        // Keyless access is allowed; an empty header would be rejected with a 401.
+        if let Some(key) = &self.api_key {
+            req = req.header("x-api-key", key.as_str());
+        }
 
         let resp = req.send().await?;
         let status = resp.status();
