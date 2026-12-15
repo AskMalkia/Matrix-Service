@@ -166,7 +166,7 @@ pub fn router() -> Routes<AppState> {
             "/tokens",
             post(register_token).delete(delete_token),
         )
-        .route("POST", "/notifications/send", post(send_notification))
+        // .route("POST", "/notifications/send", post(send_notification))
         .static_dir_fallback(STATIC_DIR)
 }
 
@@ -304,39 +304,30 @@ async fn delete_token(
     }
 }
 
-async fn send_notification(
-    State(state): State<AppState>,
-    Json(payload): Json<SendNotificationRequest>,
-) -> impl IntoResponse {
-    let tokens = match db::load_target_tokens(&state.db, payload.token.as_deref()).await {
-        Ok(t) => t,
-        Err(e) => {
-            error!("Failed to query tokens from database: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+// async fn send_notification(
+//     State(state): State<AppState>,
+//     Json(payload): Json<SendNotificationRequest>,
+// ) -> impl IntoResponse {
+//     let tokens = match db::load_target_tokens(&state.db, payload.token.as_deref()).await {
+//         Ok(t) => t,
+//         Err(e) => {
+//             error!("Failed to query tokens from database: {}", e);
+//             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+//         }
+//     };
 
-    match fcm::send_to_tokens(
-        &state.http,
-        &state.auth,
-        &state.project_id,
-        &tokens,
-        &payload.title,
-        &payload.body,
-    )
-    .await
-    {
-        Ok(report) => (
-            StatusCode::OK,
-            Json(SendNotificationResponse {
-                sent: report.sent,
-                failed: report.failed,
-            }),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to send notifications: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
+//     match fcm::send_to_tokens(&state.http, &tokens, &payload.title, &payload.body).await {
+//         Ok(report) => (
+//             StatusCode::OK,
+//             Json(SendNotificationResponse {
+//                 sent: report.sent,
+//                 failed: report.failed,
+//             }),
+//         )
+//             .into_response(),
+//         Err(e) => {
+//             error!("Failed to send notifications: {}", e);
+//             StatusCode::INTERNAL_SERVER_ERROR.into_response()
+//         }
+//     }
+// }

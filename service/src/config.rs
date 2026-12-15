@@ -6,7 +6,6 @@ use tokio::fs;
 pub struct AppConfig {
     pub bind_addr: Option<String>,
     pub database: DatabaseConfig,
-    pub firebase: FirebaseConfig,
     pub coin_gecko: String,
     pub sec_user_agent: String,
     /// Optional: without a key Jupiter is reachable but more tightly rate limited.

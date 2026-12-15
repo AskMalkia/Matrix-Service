@@ -39,8 +39,6 @@ pub use utils::*;
 pub struct AppState {
     pub db: Database,
     pub http: Client,
-    pub auth: Arc<CustomServiceAccount>,
-    pub project_id: String,
     pub siws: siws::Siws,
     /// The latest xStocks snapshot, written by the background poller.
     pub gecko: gecko::GeckoStore,
@@ -72,17 +70,6 @@ async fn main() {
     let port = bind_addr.rsplit(':').next().unwrap_or("3000").to_string();
 
     let db = db::init_db(&cfg.database.path).await.unwrap();
-    // Owned, not borrowed: it moves into `spawn_blocking` below, which needs
-    // a 'static value (a borrow of `cfg` failed to compile in release builds).
-    let service_acc_path = cfg.firebase.service_account_path.clone();
-    #[cfg(debug_assertions)]
-    let service_acc_path = Utils::path_from_workspace(&service_acc_path);
-
-    let service_acc_path_display = service_acc_path.to_string();
-    let auth = spawn_blocking(move || CustomServiceAccount::from_file(service_acc_path))
-        .await
-        .unwrap()
-        .unwrap();
 
     #[cfg(debug_assertions)]
     let kev_path = Utils::path_from_workspace(&cfg.kev.model_path);
@@ -113,8 +100,6 @@ async fn main() {
     let state = AppState {
         db,
         http,
-        auth: Arc::new(auth),
-        project_id: cfg.firebase.project_id,
         siws: siws::Siws::new(siws::SiwsConfig {
             domain: matrix_common::Utils::get_domain(cfg!(debug_assertions)).to_string(),
             uri: matrix_common::Utils::get_uri(cfg!(debug_assertions)).to_string(),
@@ -166,8 +151,6 @@ async fn main() {
         println!("   >> container address: http://{ip}:{port}");
     }
     println!("   >> database: {}", cfg.database.path);
-    println!("   >> firebase project: {}", state.project_id);
-    println!("   >> service account: {service_acc_path_display}");
     println!("   >> kev model: {kev_path}");
     println!(
         "   >> signals: top {} stocks, {} days of news, {}s budget, every {}",
