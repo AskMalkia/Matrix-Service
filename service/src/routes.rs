@@ -24,7 +24,6 @@ const DEFAULT_TOP_STOCKS: usize = 10;
 /// Upper bound on `?limit=`, so one request cannot ask for the whole table.
 const MAX_TOP_STOCKS: usize = 250;
 
-
 pub struct Routes<S = ()> {
     router: Router<S>,
     table: Vec<(&'static str, &'static str)>,
@@ -131,12 +130,33 @@ impl SignalsResponse {
     }
 }
 
+/// One stock on `/signals/full`: the signal's fields, plus the stock's full
+/// data under `stock` (`null` if the poller has since dropped it).
+#[derive(Serialize)]
+pub struct SignalWithStock {
+    #[serde(flatten)]
+    pub signal: StoredSignal,
+    pub stock: Option<XStockRecord>,
+}
+
+#[derive(Serialize)]
+pub struct FullSignalsResponse {
+    /// "loading", "ready" or "failed: ...".
+    pub kev_status: String,
+    /// The most recent call time among the signals (unix seconds).
+    pub updated_at: Option<i64>,
+    pub count: usize,
+    /// One per stock in `xstock_signals`, largest company market cap first.
+    pub signals: Vec<SignalWithStock>,
+}
+
 pub fn router() -> Routes<AppState> {
     Routes::new()
         .static_file("/favicon.ico", FAVICON_PATH)
         .route("GET", "/health", get(health))
         .route("GET", "/stocks/top", get(top_stocks))
         .route("GET", "/signals", get(latest_signals))
+        .route("GET", "/signals/full", get(full_signals))
         .route("POST", "/signals/run", post(run_signals))
         .route("GET", "/signals/{ticker}", get(ticker_signals))
         .route("POST", "/auth/challenge", post(siws::challenge))
@@ -208,6 +228,33 @@ async fn latest_signals(State(state): State<AppState>) -> impl IntoResponse {
             .into_response(),
         Err(e) => {
             error!("Failed to query the signals: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The current signals joined with their stocks' data: only the stocks in
+/// `xstock_signals` (the top N), not the whole `xstocks` table.
+async fn full_signals(State(state): State<AppState>) -> impl IntoResponse {
+    match db::load_signals_with_stocks(&state.db).await {
+        Ok(rows) => {
+            let signals: Vec<SignalWithStock> = rows
+                .into_iter()
+                .map(|(signal, stock)| SignalWithStock { signal, stock })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(FullSignalsResponse {
+                    kev_status: state.signals.status(),
+                    updated_at: signals.iter().map(|s| s.signal.created_at).max(),
+                    count: signals.len(),
+                    signals,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            error!("Failed to query the signals with their stocks: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

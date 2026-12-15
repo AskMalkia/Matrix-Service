@@ -463,37 +463,43 @@ fn bool_at(row: &Row, i: usize) -> Option<bool> {
 }
 
 fn row_to_record(row: &Row) -> Option<XStockRecord> {
+    row_to_record_at(row, 0)
+}
+
+/// Reads an `XStockRecord` from the columns of `xstock_select()` starting at
+/// column `b` of the row (0 when they come first).
+fn row_to_record_at(row: &Row, b: usize) -> Option<XStockRecord> {
     Some(XStockRecord {
-        coingecko_id: text_at(row, 0)?,
-        name: text_at(row, 1)?,
-        ticker: text_at(row, 2)?,
-        onchain_ticker: text_at(row, 3)?,
-        onchain_address: text_at(row, 4)?,
-        sec_cik: i64_at(row, 5).unwrap_or_default() as u64,
-        sec_name: text_at(row, 6),
-        sec_exchange: text_at(row, 7),
-        sec_kind: text_at(row, 8).unwrap_or_default(),
-        name_matches: bool_at(row, 9).unwrap_or(true),
-        cg_price_usd: f64_at(row, 10),
-        cg_market_cap_usd: f64_at(row, 11),
-        cg_market_cap_rank: i64_at(row, 12).map(|v| v as u32),
-        cg_volume_24h_usd: f64_at(row, 13),
-        cg_change_24h_pct: f64_at(row, 14),
-        cg_last_updated: text_at(row, 15),
-        jup_price_usd: f64_at(row, 16),
-        jup_market_cap_usd: f64_at(row, 17),
-        jup_liquidity_usd: f64_at(row, 18),
-        jup_volume_24h_usd: f64_at(row, 19),
-        jup_traders_24h: f64_at(row, 20),
-        jup_holder_count: f64_at(row, 21),
-        jup_organic_score: f64_at(row, 22),
-        jup_is_verified: bool_at(row, 23),
-        jup_mint_authority_disabled: bool_at(row, 24),
-        jup_freeze_authority_disabled: bool_at(row, 25),
-        company_market_cap_usd: f64_at(row, 26),
-        company_industry: text_at(row, 27),
-        avg_volume_10d_shares: f64_at(row, 28),
-        avg_volume_3m_shares: f64_at(row, 29),
+        coingecko_id: text_at(row, b + 0)?,
+        name: text_at(row, b + 1)?,
+        ticker: text_at(row, b + 2)?,
+        onchain_ticker: text_at(row, b + 3)?,
+        onchain_address: text_at(row, b + 4)?,
+        sec_cik: i64_at(row, b + 5).unwrap_or_default() as u64,
+        sec_name: text_at(row, b + 6),
+        sec_exchange: text_at(row, b + 7),
+        sec_kind: text_at(row, b + 8).unwrap_or_default(),
+        name_matches: bool_at(row, b + 9).unwrap_or(true),
+        cg_price_usd: f64_at(row, b + 10),
+        cg_market_cap_usd: f64_at(row, b + 11),
+        cg_market_cap_rank: i64_at(row, b + 12).map(|v| v as u32),
+        cg_volume_24h_usd: f64_at(row, b + 13),
+        cg_change_24h_pct: f64_at(row, b + 14),
+        cg_last_updated: text_at(row, b + 15),
+        jup_price_usd: f64_at(row, b + 16),
+        jup_market_cap_usd: f64_at(row, b + 17),
+        jup_liquidity_usd: f64_at(row, b + 18),
+        jup_volume_24h_usd: f64_at(row, b + 19),
+        jup_traders_24h: f64_at(row, b + 20),
+        jup_holder_count: f64_at(row, b + 21),
+        jup_organic_score: f64_at(row, b + 22),
+        jup_is_verified: bool_at(row, b + 23),
+        jup_mint_authority_disabled: bool_at(row, b + 24),
+        jup_freeze_authority_disabled: bool_at(row, b + 25),
+        company_market_cap_usd: f64_at(row, b + 26),
+        company_industry: text_at(row, b + 27),
+        avg_volume_10d_shares: f64_at(row, b + 28),
+        avg_volume_3m_shares: f64_at(row, b + 29),
     })
 }
 
@@ -501,14 +507,19 @@ fn row_to_record(row: &Row) -> Option<XStockRecord> {
 /// market cap (26), industry (27), 10-day and 3-month average volume in
 /// shares (28, 29). For queries over `XSTOCK_FROM`.
 fn xstock_select() -> String {
-    let cols: Vec<String> = XSTOCK_COLUMNS
-        .split(',')
-        .map(|c| format!("x.{}", c.trim()))
-        .collect();
     format!(
         "{}, p.market_cap_usd, p.industry, p.avg_volume_10d_shares, p.avg_volume_3m_shares",
-        cols.join(", ")
+        prefixed(XSTOCK_COLUMNS, "x")
     )
+}
+
+/// "a, b" with alias "x" -> "x.a, x.b".
+fn prefixed(columns: &str, alias: &str) -> String {
+    columns
+        .split(',')
+        .map(|c| format!("{alias}.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const XSTOCK_FROM: &str = "xstocks x LEFT JOIN company_profiles p ON p.ticker = x.ticker";
@@ -789,6 +800,35 @@ pub async fn load_signal_for_ticker(
             .into_iter()
             .next(),
     )
+}
+
+/// The current signals, one per stock, largest company first, each with its
+/// stock's data from `xstocks` (and `company_profiles`). The stock is `None`
+/// when the poller has since dropped it from `xstocks`.
+pub async fn load_signals_with_stocks(
+    db: &Database,
+) -> Result<Vec<(StoredSignal, Option<XStockRecord>)>, turso::Error> {
+    let conn = db.connect()?;
+    let sql = format!(
+        "SELECT {}, {}
+         FROM xstock_signals s
+         LEFT JOIN xstocks x ON x.coingecko_id = s.coingecko_id
+         LEFT JOIN company_profiles p ON p.ticker = x.ticker
+         ORDER BY s.rank ASC",
+        prefixed(SIGNAL_COLUMNS, "s"),
+        xstock_select()
+    );
+    // The stock's columns start right after the signal's.
+    let stock_at = SIGNAL_COLUMNS.split(',').count();
+    let mut rows = conn.query(&sql, ()).await?;
+
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if let Some(signal) = row_to_signal(&row) {
+            out.push((signal, row_to_record_at(&row, stock_at)));
+        }
+    }
+    Ok(out)
 }
 
 /// Ends a run: `selected` is this run's top N as `(coingecko_id, rank)`.
