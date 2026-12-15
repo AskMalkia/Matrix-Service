@@ -119,7 +119,7 @@ async fn main() {
             domain: matrix_common::Utils::get_domain(cfg!(debug_assertions)).to_string(),
             uri: matrix_common::Utils::get_uri(cfg!(debug_assertions)).to_string(),
             statement: "Sign in to AskMalkia".into(),
-            chain_id: "mainnet".into(),
+            chain_id: "localnet".into(),
             challenge_ttl: SignedDuration::from_secs(300),
             session_ttl: SignedDuration::from_hours(24),
         }),
