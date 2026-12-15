@@ -17,6 +17,7 @@ mod fcm;
 mod gecko;
 mod jupiter;
 mod kev;
+mod profiles;
 mod routes;
 mod sec;
 mod signals;
@@ -90,9 +91,17 @@ async fn main() {
 
     let http = Client::new();
 
-    // Kev loads in the background; the server starts serving right away and
-    // `/signals/run` answers 503 until the model is ready.
+    // Background task: load Kev, wait for the poller's first xStocks, then
+    // news -> Kev -> the `xstock_signals` table every `interval_secs`. The
+    // server serves right away; `/signals/run` answers 503 until Kev is ready.
     let kev_cfg = cfg.kev.clone();
+
+    // Background task: company market caps and average trading volumes from
+    // Finnhub into `company_profiles`. The market caps rank the stocks for
+    // Kev; the volumes feed the TradFi liquidity filter.
+    let _profiles_task =
+        profiles::spawn_profile_refresher(http.clone(), cfg.finnhub_api_key.clone(), db.clone());
+
     let signals = signals::SignalService::start(
         cfg.kev,
         kev_path.clone(),
@@ -161,8 +170,15 @@ async fn main() {
     println!("   >> service account: {service_acc_path_display}");
     println!("   >> kev model: {kev_path}");
     println!(
-        "   >> signals: top {} stocks, {} days of news, {}s budget, run on startup: {}",
-        kev_cfg.top_n, kev_cfg.news_days, kev_cfg.budget_secs, kev_cfg.run_on_startup
+        "   >> signals: top {} stocks, {} days of news, {}s budget, every {}",
+        kev_cfg.top_n,
+        kev_cfg.news_days,
+        kev_cfg.budget_secs,
+        if kev_cfg.interval_secs == 0 {
+            "(off, manual only)".to_string()
+        } else {
+            format!("{}s", kev_cfg.interval_secs)
+        }
     );
 
     let route_table = routes::router();

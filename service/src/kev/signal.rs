@@ -13,7 +13,9 @@ use crate::MatrixResult;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{Answer, Kev, Question, QuestionKind, ScoredNews, Sentiment, SentimentLabel};
+use super::{
+    Answer, Kev, Question, QuestionKind, ScoredNews, Sentiment, SentimentLabel, StockQuote,
+};
 use crate::gecko::XStockRecord;
 
 // ---------------------------------------------------------------------------
@@ -54,6 +56,10 @@ pub struct SignalConfig {
     pub neutral_margin: f64,
     /// Echo the exact text Kev read into the output (handy while tuning).
     pub include_state: bool,
+    /// Ask only the buy / sell question, which is all the action needs.
+    /// `false` also asks the four diagnostic questions (news tone, momentum,
+    /// liquidity, risk), which costs roughly half as much time again.
+    pub decision_only: bool,
 }
 
 impl Default for SignalConfig {
@@ -63,6 +69,7 @@ impl Default for SignalConfig {
             buy_threshold: 0.5,
             neutral_margin: 0.10,
             include_state: true,
+            decision_only: true,
         }
     }
 }
@@ -147,7 +154,23 @@ pub struct StockBrief {
     pub onchain_address: String,
     pub company_name: String,
     pub exchange: Option<String>,
+    pub industry: Option<String>,
     pub is_fund: bool,
+
+    /// The company's own market cap (Finnhub profile).
+    pub company_market_cap_usd: Option<f64>,
+
+    /// The real stock (Finnhub quote and metrics).
+    pub stock_price_usd: Option<f64>,
+    pub prev_close_usd: Option<f64>,
+    pub day_change_pct: Option<f64>,
+    /// Average daily traded value of the real stock, in USD.
+    pub avg_dollar_volume_usd: Option<f64>,
+    /// 10-day average volume divided by 3-month average volume.
+    pub volume_ratio_10d_vs_3m: Option<f64>,
+    /// Token price versus the real stock price, in percent. Large values
+    /// mean the token has drifted from the stock (thin pool, market closed).
+    pub gap_vs_stock_pct: Option<f64>,
 
     /// CoinGecko figures for the token, across every venue it tracks.
     pub price_usd: Option<f64>,
@@ -262,6 +285,22 @@ pub fn company_name(r: &XStockRecord) -> String {
     normalize_company_name(Some(&raw), &r.ticker)
 }
 
+/// Daily traded value of a stock below this share of its market cap is
+/// treated as a bad reading (wrong symbol or units), not a real illiquid
+/// stock: even very quiet large caps turn over far more than 0.001% a day.
+const MIN_PLAUSIBLE_TURNOVER: f64 = 1e-5;
+
+/// The real stock's average daily traded value in USD: average shares (10-day,
+/// else 3-month) x `price`. `None` when a figure is missing or implausible.
+pub fn avg_dollar_volume(r: &XStockRecord, price: Option<f64>) -> Option<f64> {
+    let shares = r.avg_volume_10d_shares.or(r.avg_volume_3m_shares)?;
+    let value = shares * price.filter(|p| *p > 0.0)?;
+    match r.company_market_cap_usd {
+        Some(mcap) if value < mcap * MIN_PLAUSIBLE_TURNOVER => None,
+        _ => Some(value),
+    }
+}
+
 /// Canonicalizes a headline so wire variants differing only by `"Update:"`,
 /// single vs. double quotes, or punctuation deduplicate cleanly.
 fn headline_dedup_key(headline: &str) -> String {
@@ -293,13 +332,31 @@ impl StockBrief {
     /// The filter step: copies only the fields Kev should see.
     ///
     /// `news` is the article list from `sentiment::analyze`, which has already
-    /// dropped off-topic articles and is sorted newest first.
+    /// dropped off-topic articles and is sorted newest first. `quote` is the
+    /// real stock's quote, when Finnhub returned one.
     pub fn from_record(
         r: &XStockRecord,
+        quote: Option<&StockQuote>,
         sentiment: Sentiment,
         news: &[ScoredNews],
         cfg: &BriefConfig,
     ) -> Self {
+        let stock_price = quote.and_then(|q| q.price_usd);
+        let prev_close = quote.and_then(|q| q.prev_close_usd);
+        let day_change_pct = match (stock_price, prev_close) {
+            (Some(p), Some(pc)) if pc > 0.0 => Some((p / pc - 1.0) * 100.0),
+            _ => None,
+        };
+        let volume_ratio = match (r.avg_volume_10d_shares, r.avg_volume_3m_shares) {
+            (Some(a), Some(b)) if b > 0.0 => Some(a / b),
+            _ => None,
+        };
+        let token_price = r.jup_price_usd.or(r.cg_price_usd);
+        let gap_vs_stock_pct = match (token_price, stock_price) {
+            (Some(t), Some(p)) if t > 0.0 && p > 0.0 => Some((t / p - 1.0) * 100.0),
+            _ => None,
+        };
+
         let token = cfg.include_token.then(|| TokenBrief {
             price_usd: r.jup_price_usd,
             market_cap_usd: r.jup_market_cap_usd,
@@ -338,7 +395,16 @@ impl StockBrief {
             onchain_address: r.onchain_address.clone(),
             company_name: company_name(r),
             exchange: r.sec_exchange.clone(),
+            industry: r.company_industry.clone(),
             is_fund: r.sec_kind == "fund",
+            company_market_cap_usd: r.company_market_cap_usd,
+            stock_price_usd: stock_price,
+            prev_close_usd: prev_close,
+            day_change_pct,
+            // Price it at the real stock when known, else the token.
+            avg_dollar_volume_usd: avg_dollar_volume(r, stock_price.or(r.cg_price_usd)),
+            volume_ratio_10d_vs_3m: volume_ratio,
+            gap_vs_stock_pct,
             price_usd: r.cg_price_usd,
             change_24h_pct: r.cg_change_24h_pct,
             market_cap_usd: r.cg_market_cap_usd,
@@ -360,25 +426,64 @@ impl StockBrief {
         if let Some(e) = &self.exchange {
             let _ = write!(head, ", exchange: {e}");
         }
+        if let Some(i) = &self.industry {
+            let _ = write!(head, ", sector: {i}");
+        }
         let _ = writeln!(s, "{head}.");
 
-        let _ = writeln!(
-            s,
-            "Tokenized stock price: {} ({} over 24 hours).",
+        // The real stock first: this is what the token tracks.
+        if self.company_market_cap_usd.is_some() {
+            let _ = writeln!(
+                s,
+                "Company market cap {}.",
+                usd(self.company_market_cap_usd)
+            );
+        }
+        if self.stock_price_usd.is_some() {
+            let _ = writeln!(
+                s,
+                "Stock price {}, previous close {} ({} vs previous close).",
+                usd(self.stock_price_usd),
+                usd(self.prev_close_usd),
+                pct(self.day_change_pct)
+            );
+        }
+        if self.avg_dollar_volume_usd.is_some() {
+            let _ = write!(
+                s,
+                "Average daily trading volume {}",
+                usd(self.avg_dollar_volume_usd)
+            );
+            match self.volume_ratio_10d_vs_3m {
+                Some(r) => {
+                    let _ = writeln!(s, "; recent volume is {r:.2}x the 3-month average.");
+                }
+                None => {
+                    let _ = writeln!(s, ".");
+                }
+            }
+        }
+
+        // Then the token.
+        let mut token_line = format!(
+            "Token {}: price {} ({} over 24 hours",
+            self.onchain_ticker,
             usd(self.price_usd),
             pct(self.change_24h_pct)
         );
+        if let Some(g) = self.gap_vs_stock_pct {
+            let _ = write!(token_line, ", {g:+.2}% versus the stock");
+        }
         let _ = writeln!(
             s,
-            "Token market cap {}, 24h trading volume {} across tracked exchanges.",
+            "{token_line}), token market cap {}, 24h trading volume {} across tracked exchanges.",
             usd(self.market_cap_usd),
             usd(self.volume_24h_usd)
         );
 
         if let Some(t) = &self.token {
             let mut line = format!(
-                "On Solana as {}: DEX liquidity {}, 24h DEX volume {} from {} traders, {} holders",
-                self.onchain_ticker,
+                "On Solana DEXs: liquidity {}, 24h volume {} from {} traders, {} holders",
                 usd(t.liquidity_usd),
                 usd(t.volume_24h_usd),
                 count(t.traders_24h),
@@ -588,7 +693,10 @@ pub fn classify(kev: &Kev, brief: &StockBrief, cfg: &SignalConfig) -> MatrixResu
     let state = brief.render();
     let prep = kev.prepare(&state)?;
 
-    let qs = trade_questions();
+    let mut qs = trade_questions();
+    if cfg.decision_only {
+        qs.truncate(1);
+    }
     let answers: Vec<Answer> = qs
         .iter()
         .map(|(_, q)| kev.decide_prepared(&prep, q))

@@ -10,7 +10,7 @@
 //! - `engine`: `Kev`, `Question`, `Answer`
 //!
 //! Stock side:
-//! - `sentiment`: Finnhub company news plus a lexicon sentiment scorer
+//! - `sentiment`: Finnhub news and quotes plus a lexicon sentiment scorer
 //! - `signal`: `XStockRecord` + news -> state text -> buy / sell / neutral
 
 // Kev is a small library: the server uses only part of its API (no single
@@ -30,10 +30,11 @@ pub use engine::{Answer, Kev, OptionSpec, Prepared, Question};
 pub use model::ModelOptions;
 pub use row::QuestionKind;
 pub use sentiment::{
-    FinnhubNews, NewsItem, ScoredNews, Sentiment, SentimentLabel, analyze, finnhub_symbol,
-    news_window,
+    FinnhubClient, NewsItem, ScoredNews, Sentiment, SentimentLabel, StockQuote, analyze,
+    finnhub_symbol, news_window,
 };
 pub use signal::{
     BriefConfig, HeadlineBrief, OptionProb, QuestionProbs, SignalConfig, SignalsOutput, StockBrief,
-    TokenBrief, TradeAction, TradeSignal, classify, classify_all, company_name, trade_questions,
+    TokenBrief, TradeAction, TradeSignal, avg_dollar_volume, classify, classify_all, company_name,
+    trade_questions,
 };

@@ -1,4 +1,5 @@
-//! Finnhub company news client plus a small, dependency-free sentiment scorer.
+//! Finnhub client (company news and stock quotes) plus a small,
+//! dependency-free sentiment scorer.
 //! The scored articles feed the "news" part of the text Kev reads.
 //!
 //! Pipeline per stock:
@@ -74,14 +75,35 @@ pub fn news_window(days: u32) -> (Date, Date) {
     (from, today)
 }
 
-/// Finnhub `/company-news`. Cheap to clone (the HTTP client is shared).
+/// The real stock's latest quote (Finnhub `/quote`). Outside US trading hours
+/// the price is the last close.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct StockQuote {
+    pub price_usd: Option<f64>,
+    pub prev_close_usd: Option<f64>,
+    /// Unix seconds of the quote.
+    pub time_unix: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawQuote {
+    #[serde(default)]
+    c: Option<f64>,
+    #[serde(default)]
+    pc: Option<f64>,
+    #[serde(default)]
+    t: Option<f64>,
+}
+
+/// Finnhub `/company-news` and `/quote`, the per-run calls. Cheap to clone
+/// (the HTTP client is shared).
 #[derive(Clone)]
-pub struct FinnhubNews {
+pub struct FinnhubClient {
     client: Client,
     api_key: String,
 }
 
-impl FinnhubNews {
+impl FinnhubClient {
     pub fn new(client: Client, api_key: impl Into<String>) -> Self {
         Self {
             client,
@@ -89,27 +111,12 @@ impl FinnhubNews {
         }
     }
 
-    /// News about `ticker` (SEC spelling is fine) published between `from`
-    /// and `to`, both inclusive. Finnhub returns the newest first.
-    pub async fn fetch(
-        &self,
-        ticker: &str,
-        from: Date,
-        to: Date,
-    ) -> Result<Vec<NewsItem>, BoxError> {
-        let symbol = finnhub_symbol(ticker);
-        let from = from.to_string();
-        let to = to.to_string();
-
+    async fn get(&self, path: &str, what: &str, query: &[(&str, &str)]) -> Result<String, BoxError> {
         let resp = self
             .client
-            .get(format!("{BASE_URL}/company-news"))
+            .get(format!("{BASE_URL}{path}"))
             .header("X-Finnhub-Token", self.api_key.as_str())
-            .query(&[
-                ("symbol", symbol.as_str()),
-                ("from", from.as_str()),
-                ("to", to.as_str()),
-            ])
+            .query(query)
             .send()
             .await?;
 
@@ -121,14 +128,48 @@ impl FinnhubNews {
                 .map(|h| format!(" ({h})"))
                 .unwrap_or_default();
             let preview: String = body.chars().take(200).collect();
-            return Err(format!(
-                "{status} from Finnhub company-news for {symbol}{hint}: {preview}"
-            )
-            .into());
+            return Err(format!("{status} from Finnhub {path} for {what}{hint}: {preview}").into());
         }
+        Ok(body)
+    }
+
+    /// News about `ticker` (SEC spelling is fine) published between `from`
+    /// and `to`, both inclusive. Finnhub returns the newest first.
+    pub async fn fetch(&self, ticker: &str, from: Date, to: Date) -> Result<Vec<NewsItem>, BoxError> {
+        let symbol = finnhub_symbol(ticker);
+        let from = from.to_string();
+        let to = to.to_string();
+        let body = self
+            .get(
+                "/company-news",
+                &symbol,
+                &[
+                    ("symbol", symbol.as_str()),
+                    ("from", from.as_str()),
+                    ("to", to.as_str()),
+                ],
+            )
+            .await?;
 
         serde_json::from_str(&body)
             .map_err(|e| format!("failed to parse Finnhub news for {symbol}: {e}").into())
+    }
+
+    /// The real stock's quote. An unknown symbol comes back as all zeros,
+    /// which ends up as `None` fields.
+    pub async fn quote(&self, ticker: &str) -> Result<StockQuote, BoxError> {
+        let symbol = finnhub_symbol(ticker);
+        let body = self
+            .get("/quote", &symbol, &[("symbol", symbol.as_str())])
+            .await?;
+        let raw: RawQuote = serde_json::from_str(&body)
+            .map_err(|e| -> BoxError { format!("failed to parse the Finnhub quote for {symbol}: {e}").into() })?;
+
+        Ok(StockQuote {
+            price_usd: raw.c.filter(|p| *p > 0.0),
+            prev_close_usd: raw.pc.filter(|p| *p > 0.0),
+            time_unix: raw.t.filter(|t| *t > 0.0).map(|t| t as i64),
+        })
     }
 }
 

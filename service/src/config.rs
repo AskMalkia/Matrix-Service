@@ -43,9 +43,15 @@ pub struct KevConfig {
     #[serde(default)]
     pub ssm_a_is_log: Option<bool>,
 
-    /// How many stocks, by market cap, to classify per run.
+    /// How many stocks, by company market cap, to classify per run.
     #[serde(default = "default_top_n")]
     pub top_n: usize,
+    /// TradFi liquidity filter: a stock whose real average daily trading
+    /// value (shares x price) is below this, in USD, is skipped and the next
+    /// largest company takes its place. 0 turns the filter off. Stocks with
+    /// no volume figure yet are kept.
+    #[serde(default = "default_min_stock_dollar_volume_usd")]
+    pub min_stock_dollar_volume_usd: f64,
     /// How many days of Finnhub news to read.
     #[serde(default = "default_news_days")]
     pub news_days: u32,
@@ -58,14 +64,24 @@ pub struct KevConfig {
     pub buy_threshold: f64,
     #[serde(default = "default_neutral_margin")]
     pub neutral_margin: f64,
-    /// Run once automatically after Kev has loaded and the poller has stored
-    /// its first xStocks. Otherwise runs only on `POST /signals/run`.
+    /// `false` (default): Kev answers only the buy / sell question. `true`:
+    /// also the four diagnostic questions, stored in `probabilities`; slower.
     #[serde(default)]
-    pub run_on_startup: bool,
+    pub extra_questions: bool,
+    /// How often the background task runs, in seconds, measured from the
+    /// start of one run to the start of the next. The first run starts as
+    /// soon as Kev has loaded and the poller has stored its first xStocks.
+    /// 0 turns the background task off (then only `POST /signals/run` runs).
+    #[serde(default = "default_interval_secs")]
+    pub interval_secs: u64,
 }
 
 fn default_top_n() -> usize {
     5
+}
+
+fn default_min_stock_dollar_volume_usd() -> f64 {
+    10_000_000.0
 }
 
 fn default_news_days() -> u32 {
@@ -74,6 +90,10 @@ fn default_news_days() -> u32 {
 
 fn default_budget_secs() -> u64 {
     150
+}
+
+fn default_interval_secs() -> u64 {
+    600
 }
 
 fn default_buy_threshold() -> f64 {

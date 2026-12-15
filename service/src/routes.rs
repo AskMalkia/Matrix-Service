@@ -24,9 +24,6 @@ const DEFAULT_TOP_STOCKS: usize = 10;
 /// Upper bound on `?limit=`, so one request cannot ask for the whole table.
 const MAX_TOP_STOCKS: usize = 250;
 
-/// How many past signals `/signals/{ticker}` returns when no limit is given.
-const DEFAULT_SIGNAL_HISTORY: usize = 20;
-const MAX_SIGNAL_HISTORY: usize = 500;
 
 pub struct Routes<S = ()> {
     router: Router<S>,
@@ -112,21 +109,14 @@ pub struct TopStocksResponse {
     pub stocks: Vec<XStockRecord>,
 }
 
-/// `?limit=` on `/signals/{ticker}`.
-#[derive(Deserialize)]
-pub struct SignalHistoryQuery {
-    pub limit: Option<usize>,
-}
-
 #[derive(Serialize)]
 pub struct SignalsResponse {
     /// "loading", "ready" or "failed: ...".
     pub kev_status: String,
-    /// `None` until a run has been stored.
-    pub run_id: Option<i64>,
-    pub created_at: Option<i64>,
+    /// The most recent call time among the signals (unix seconds).
+    pub updated_at: Option<i64>,
     pub count: usize,
-    /// Largest market cap first (latest run) or newest first (one ticker).
+    /// One per stock, largest company market cap first.
     pub signals: Vec<StoredSignal>,
 }
 
@@ -134,8 +124,7 @@ impl SignalsResponse {
     fn new(kev_status: String, signals: Vec<StoredSignal>) -> Self {
         Self {
             kev_status,
-            run_id: signals.first().map(|s| s.run_id),
-            created_at: signals.first().map(|s| s.created_at),
+            updated_at: signals.iter().map(|s| s.created_at).max(),
             count: signals.len(),
             signals,
         }
@@ -174,8 +163,8 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-/// The stocks with the largest market cap, read from the `xstocks` table the
-/// poller writes. Defaults to the top 10.
+/// The stocks with the largest company market cap, read from the `xstocks`
+/// table the poller writes. Defaults to the top 10.
 async fn top_stocks(
     State(state): State<AppState>,
     Query(query): Query<TopStocksQuery>,
@@ -201,14 +190,15 @@ async fn top_stocks(
     }
 }
 
-/// Steps 6 to 8: news for the top stocks, Kev, then the `xstock_signals`
-/// table. Answers when the run is done, within the configured budget
-/// (150 s by default). One run at a time; a second call gets 409.
+/// Runs steps 6 to 8 now, on top of the background schedule: news for the top
+/// stocks, Kev, then the `xstock_signals` table. Answers when the run is done,
+/// within the configured budget (150 s by default). One run at a time; a call
+/// during a run (manual or scheduled) gets 409.
 async fn run_signals(State(state): State<AppState>) -> Result<Json<RunReport>, SignalError> {
     state.signals.run(&state.db).await.map(Json)
 }
 
-/// Every signal of the most recent stored run.
+/// The current signals, one per stock.
 async fn latest_signals(State(state): State<AppState>) -> impl IntoResponse {
     match db::load_latest_signals(&state.db).await {
         Ok(signals) => (
@@ -217,31 +207,23 @@ async fn latest_signals(State(state): State<AppState>) -> impl IntoResponse {
         )
             .into_response(),
         Err(e) => {
-            error!("Failed to query the latest signals: {}", e);
+            error!("Failed to query the signals: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
 
-/// Signal history for one underlying ticker, e.g. `/signals/NVDA`.
+/// The current signal for one underlying ticker, e.g. `/signals/NVDA`.
+/// 404 when that stock has no signal.
 async fn ticker_signals(
     State(state): State<AppState>,
     UrlPath(ticker): UrlPath<String>,
-    Query(query): Query<SignalHistoryQuery>,
 ) -> impl IntoResponse {
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_SIGNAL_HISTORY)
-        .clamp(1, MAX_SIGNAL_HISTORY);
-
-    match db::load_signals_for_ticker(&state.db, &ticker, limit).await {
-        Ok(signals) => (
-            StatusCode::OK,
-            Json(SignalsResponse::new(state.signals.status(), signals)),
-        )
-            .into_response(),
+    match db::load_signal_for_ticker(&state.db, &ticker).await {
+        Ok(Some(signal)) => (StatusCode::OK, Json(signal)).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
-            error!("Failed to query signals for {}: {}", ticker, e);
+            error!("Failed to query the signal for {}: {}", ticker, e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

@@ -239,10 +239,12 @@ impl From<MarketCoin> for XStock {
 /// An xStock that passed both filters, merging CoinGecko, the SEC ticker lists
 /// and Jupiter, plus its onchain address. This is what gets stored.
 ///
-/// On the two market caps: `cg_*` figures cover every venue CoinGecko tracks
-/// for the token, centralized exchanges included, while `jup_*` figures cover
-/// Solana DEX trading only. Neither is the underlying company's equity market
-/// cap; see the note in the README.
+/// On the market caps: `cg_*` figures cover every venue CoinGecko tracks for
+/// the token, centralized exchanges included, while `jup_*` figures cover
+/// Solana DEX trading only. Both measure the TOKEN (tokens in circulation x
+/// price), so a stock crypto traders like (MSTR) can out-rank a far larger
+/// company (AAPL). `company_market_cap_usd` is the company's own value and is
+/// what the stocks are ranked by.
 #[derive(Debug, Clone, Serialize)]
 pub struct XStockRecord {
     /// CoinGecko id, e.g. "nvidia-xstock". Primary key.
@@ -285,6 +287,17 @@ pub struct XStockRecord {
     pub jup_is_verified: Option<bool>,
     pub jup_mint_authority_disabled: Option<bool>,
     pub jup_freeze_authority_disabled: Option<bool>,
+
+    /// The company's real stock-market value (Finnhub profile), in USD. Not
+    /// stored in `xstocks`: it is joined in from `company_profiles` when the
+    /// table is read, so it is `None` in records fresh from the poller.
+    pub company_market_cap_usd: Option<f64>,
+    /// Finnhub industry, e.g. "Semiconductors". Joined in like the above.
+    pub company_industry: Option<String>,
+    /// The real stock's average daily volume in SHARES (Finnhub, refreshed
+    /// daily), over 10 days and 3 months. Joined in like the above.
+    pub avg_volume_10d_shares: Option<f64>,
+    pub avg_volume_3m_shares: Option<f64>,
 }
 
 /// An immutable view of the latest successful run.

@@ -1,14 +1,19 @@
-//! Steps 6 to 8 of the pipeline:
+//! Steps 6 to 8 of the pipeline, run by a background tokio task every
+//! `interval_secs` (and on demand by `POST /signals/run`):
 //!
-//! 6. the top `top_n` stocks by market cap (from the `xstocks` table) ->
-//!    Finnhub company news for each, fetched concurrently
+//! 6. the top `top_n` stocks by company market cap (from the `xstocks`
+//!    table), skipping any below the TradFi volume floor -> Finnhub company
+//!    news and the real stock quote for each, fetched concurrently
 //! 7. record + scored news -> `StockBrief` -> Kev -> buy / sell / neutral
 //! 8. the results -> the `xstock_signals` table
 //!
+//! The ranking is by company market cap (`company_profiles`, filled from
+//! Finnhub by `profiles.rs`), not by the token's market cap.
+//!
 //! The whole run is held to `budget_secs`. Kev runs on a blocking thread, one
-//! stock at a time, and a stock is skipped when the time left is shorter than
-//! the slowest stock so far. One stock that is already running cannot be cut
-//! short.
+//! stock at a time, and each stock is saved as soon as it is classified. A
+//! stock is skipped when the time left is shorter than the slowest stock so
+//! far; one that is already running cannot be cut short.
 
 use std::{
     fmt,
@@ -25,7 +30,11 @@ use camino::Utf8PathBuf;
 use jiff::Timestamp;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, task::JoinSet, time::timeout};
+use tokio::{
+    sync::Mutex,
+    task::JoinSet,
+    time::{self, MissedTickBehavior, timeout},
+};
 use tracing::{error, info, warn};
 use turso::Database;
 
@@ -34,33 +43,39 @@ use crate::{
     db,
     gecko::XStockRecord,
     kev::{
-        self, FinnhubNews, HeadlineBrief, Kev, ModelOptions, NewsItem, QuestionProbs,
-        SentimentLabel, SignalConfig, StockBrief, TradeAction, TradeSignal,
+        self, FinnhubClient, HeadlineBrief, Kev, ModelOptions, NewsItem, QuestionProbs,
+        SentimentLabel, SignalConfig, StockBrief, StockQuote, TradeAction, TradeSignal,
     },
 };
 
 /// Most relevant articles kept per stock; the brief shows up to 6 headlines.
 const MAX_ARTICLES: usize = 10;
+/// How many ranked stocks to look at to fill `top_n` after the TradFi volume
+/// filter, as a multiple of `top_n`.
+const CANDIDATE_FACTOR: usize = 3;
 /// Cap on one Finnhub call, so a slow response cannot eat the whole budget.
 const NEWS_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time kept back at the end of a run for writing to the database.
 const DB_RESERVE: Duration = Duration::from_secs(5);
 /// Attempts to write a run, in case the poller holds the write lock.
 const DB_ATTEMPTS: u32 = 5;
-/// How long `run_on_startup` waits for the poller's first stored xStocks.
-const STARTUP_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How often the background task checks for the poller's first xStocks.
 const STARTUP_POLL: Duration = Duration::from_secs(5);
+/// Longest the first run waits for every company market cap to be fetched;
+/// after that it ranks what it has (stocks without a figure go last).
+const PROFILE_WAIT: Duration = Duration::from_secs(3 * 60);
 
 // ---------------------------------------------------------------------------
 // stored and returned types
 // ---------------------------------------------------------------------------
 
-/// One row of the `xstock_signals` table, and what the API returns.
+/// One row of the `xstock_signals` table (one per stock, its latest call),
+/// and what the API returns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredSignal {
-    /// Unix milliseconds when the run started; shared by every row of a run.
+    /// Unix milliseconds when the run that made this call started.
     pub run_id: i64,
-    /// Position in this run: 1 = largest market cap.
+    /// Position in the latest run: 1 = largest company market cap.
     pub rank: i64,
     pub coingecko_id: String,
     pub ticker: String,
@@ -80,10 +95,18 @@ pub struct StoredSignal {
     pub sentiment_label: SentimentLabel,
     pub articles_scored: i64,
 
-    /// The market data Kev was shown (CoinGecko, token figures).
+    /// The market data Kev was shown. `market_cap_usd` is the token's
+    /// (CoinGecko); `company_market_cap_usd` is the company's (Finnhub) and
+    /// is what `rank` follows.
     pub price_usd: Option<f64>,
     pub change_24h_pct: Option<f64>,
     pub market_cap_usd: Option<f64>,
+    pub company_market_cap_usd: Option<f64>,
+    /// The real stock (Finnhub quote), the token's gap to it in percent, and
+    /// the stock's average daily traded value in USD.
+    pub stock_price_usd: Option<f64>,
+    pub gap_vs_stock_pct: Option<f64>,
+    pub avg_dollar_volume_usd: Option<f64>,
 
     pub headlines: Vec<HeadlineBrief>,
     /// Every question Kev answered, with all option probabilities.
@@ -174,8 +197,9 @@ struct Inner {
 }
 
 impl SignalService {
-    /// Returns at once; Kev loads in the background. Until it has loaded,
-    /// `run` answers `SignalError::Loading`.
+    /// Returns at once. A background task loads Kev, waits for the poller's
+    /// first xStocks, then runs steps 6 to 8 every `interval_secs`. Until Kev
+    /// has loaded, `run` answers `SignalError::Loading`.
     pub fn start(
         cfg: KevConfig,
         model_path: Utf8PathBuf,
@@ -209,11 +233,12 @@ impl SignalService {
             let signal_cfg = SignalConfig {
                 buy_threshold: cfg.buy_threshold,
                 neutral_margin: cfg.neutral_margin,
+                decision_only: !cfg.extra_questions,
                 ..SignalConfig::default()
             };
             let engine = SignalEngine {
                 kev: Arc::new(model),
-                news: FinnhubNews::new(http, finnhub_api_key),
+                finnhub: FinnhubClient::new(http, finnhub_api_key),
                 model_name: model_path
                     .file_name()
                     .unwrap_or(model_path.as_str())
@@ -221,12 +246,21 @@ impl SignalService {
                 signal_cfg,
                 cfg,
             };
-            let run_on_startup = engine.cfg.run_on_startup;
+            let interval_secs = engine.cfg.interval_secs;
+            let budget_secs = engine.cfg.budget_secs;
             let _ = this.inner.engine.set(engine);
 
-            if run_on_startup {
-                this.run_when_stocks_ready(db).await;
+            if interval_secs == 0 {
+                info!("Signal background task is off (interval_secs = 0); use POST /signals/run");
+                return;
             }
+            if interval_secs < budget_secs {
+                warn!(
+                    "interval_secs ({interval_secs}) is shorter than budget_secs ({budget_secs}); \
+                     a slow run delays the next one"
+                );
+            }
+            this.run_forever(db, Duration::from_secs(interval_secs)).await;
         });
 
         service
@@ -271,29 +305,70 @@ impl SignalService {
         .map_err(|e| SignalError::Internal(format!("signal run task failed: {e}")))?
     }
 
-    async fn run_when_stocks_ready(&self, db: Database) {
-        let t0 = Instant::now();
+    /// The background task: waits for the poller's first xStocks and their
+    /// company market caps, runs at once, then every `every`. Runs forever.
+    async fn run_forever(&self, db: Database, every: Duration) {
+        let mut waiting_logged = false;
         loop {
             match db::get_ordered_stocks(&db, 1).await {
                 Ok(s) if !s.is_empty() => break,
-                Ok(_) => {}
-                Err(e) => warn!("Startup signal run: could not read xstocks: {e}"),
+                Ok(_) => {
+                    if !waiting_logged {
+                        info!("Signal task: waiting for the poller's first stored xStocks");
+                        waiting_logged = true;
+                    }
+                }
+                Err(e) => warn!("Signal task: could not read xstocks: {e}"),
             }
-            if t0.elapsed() >= STARTUP_WAIT {
-                warn!("Startup signal run skipped: no xStocks stored after {STARTUP_WAIT:?}");
-                return;
-            }
-            tokio::time::sleep(STARTUP_POLL).await;
+            time::sleep(STARTUP_POLL).await;
         }
 
-        match self.run(&db).await {
-            Ok(r) => info!(
-                "Startup signal run: {} signals in {} ms, {} warnings",
-                r.signals.len(),
-                r.elapsed_ms,
-                r.warnings.len()
-            ),
-            Err(e) => warn!("Startup signal run failed: {e}"),
+        // Without the company market caps the top stocks would be picked by
+        // token market cap, which is the wrong ranking.
+        let t0 = Instant::now();
+        let mut last_logged = -1;
+        loop {
+            match db::count_missing_profiles(&db).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if n != last_logged {
+                        info!("Signal task: waiting for company market caps, {n} stocks left");
+                        last_logged = n;
+                    }
+                }
+                Err(e) => warn!("Signal task: could not read company_profiles: {e}"),
+            }
+            if t0.elapsed() >= PROFILE_WAIT {
+                warn!(
+                    "Signal task: some company market caps are still missing after {PROFILE_WAIT:?}; \
+                     running anyway, those stocks rank last"
+                );
+                break;
+            }
+            time::sleep(STARTUP_POLL).await;
+        }
+
+        info!("Signal task: running now, then every {}s", every.as_secs());
+        let mut ticker = time::interval(every);
+        // A run longer than the interval pushes the next one back instead of
+        // starting a burst of catch-up runs.
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+        loop {
+            // The first tick completes immediately.
+            ticker.tick().await;
+            match self.run(&db).await {
+                Ok(r) => info!(
+                    "Signal task: stored {} signals in {} ms ({} warnings)",
+                    r.signals.len(),
+                    r.elapsed_ms,
+                    r.warnings.len()
+                ),
+                Err(SignalError::AlreadyRunning) => {
+                    info!("Signal task: a manual run is in progress, skipping this round")
+                }
+                Err(e) => warn!("Signal task: run failed, retrying next round: {e}"),
+            }
         }
     }
 }
@@ -305,7 +380,7 @@ impl SignalService {
 #[derive(Clone)]
 struct SignalEngine {
     kev: Arc<Kev>,
-    news: FinnhubNews,
+    finnhub: FinnhubClient,
     model_name: String,
     signal_cfg: SignalConfig,
     cfg: KevConfig,
@@ -320,12 +395,31 @@ impl SignalEngine {
         let created_at = now.as_second();
         let mut warnings: Vec<String> = Vec::new();
 
-        // --- the input: step 5's ranking, largest market cap first ---
-        let stocks = db::get_ordered_stocks(&db, self.cfg.top_n.max(1))
+        // --- the input: largest company market cap first, minus stocks
+        // below the TradFi volume floor ---
+        let top_n = self.cfg.top_n.max(1);
+        let candidates = db::get_ordered_stocks(&db, top_n * CANDIDATE_FACTOR)
             .await
             .map_err(|e| SignalError::Database(e.to_string()))?;
-        if stocks.is_empty() {
+        if candidates.is_empty() {
             return Err(SignalError::NoStocks);
+        }
+        let min_volume = self.cfg.min_stock_dollar_volume_usd;
+        let mut stocks: Vec<XStockRecord> = Vec::with_capacity(top_n);
+        for r in candidates {
+            if stocks.len() == top_n {
+                break;
+            }
+            // Priced at the token, which tracks the stock; no quote yet.
+            match kev::avg_dollar_volume(&r, r.cg_price_usd) {
+                Some(v) if min_volume > 0.0 && v < min_volume => warnings.push(format!(
+                    "{} skipped: average daily trading volume ${:.1}M is below ${:.1}M",
+                    r.ticker,
+                    v / 1e6,
+                    min_volume / 1e6
+                )),
+                _ => stocks.push(r),
+            }
         }
         info!(
             "Signal run {run_id}: {} stocks, budget {}s",
@@ -333,20 +427,21 @@ impl SignalEngine {
             self.cfg.budget_secs
         );
 
-        // --- Step 6: company news, every stock at once ---
-        let news = self.fetch_news(&stocks, &mut warnings).await;
+        // --- Step 6: company news and stock quotes, every stock at once ---
+        let fetched = self.fetch_finnhub(&stocks, &mut warnings).await;
 
         let briefs: Vec<StockBrief> = stocks
             .iter()
-            .zip(news)
-            .map(|(r, items)| {
+            .zip(fetched)
+            .map(|(r, (items, quote))| {
                 let name = kev::company_name(r);
                 let (sentiment, scored) = kev::analyze(&r.ticker, Some(&name), items, MAX_ARTICLES);
-                StockBrief::from_record(r, sentiment, &scored, &self.signal_cfg.brief)
+                StockBrief::from_record(r, quote.as_ref(), sentiment, &scored, &self.signal_cfg.brief)
             })
             .collect();
 
-        // --- Step 7: Kev, one stock at a time on a blocking thread ---
+        // --- Steps 7 and 8: Kev, one stock at a time on a blocking thread,
+        // each result saved as soon as it is ready ---
         let mut signals: Vec<StoredSignal> = Vec::new();
         let mut slowest = Duration::ZERO;
 
@@ -383,20 +478,33 @@ impl SignalEngine {
                         sig.state_tokens,
                         sig.elapsed_ms
                     );
-                    signals.push(self.to_stored(run_id, created_at, i + 1, &stocks[i], &brief, sig));
+                    let stored = self.to_stored(run_id, created_at, i + 1, &stocks[i], &brief, sig);
+
+                    // --- Step 8: store this stock now, so rows appear as the
+                    // run goes and a cut-short run keeps what it finished ---
+                    // A failed write keeps the result in the response, with a warning.
+                    if let Err(e) = insert_with_retry(&db, std::slice::from_ref(&stored)).await {
+                        error!("Failed to store the {ticker} signal of run {run_id}: {e}");
+                        warnings.push(format!("{ticker} was not saved to the database: {e}"));
+                    }
+                    signals.push(stored);
                 }
                 Ok((_, Err(e))) => warnings.push(format!("Kev failed on {ticker}: {e:?}")),
                 Err(e) => warnings.push(format!("Kev task for {ticker} failed: {e}")),
             }
         }
 
-        // --- Step 8: store ---
-        // A failed write keeps the results in the response, with a warning.
-        if !signals.is_empty()
-            && let Err(e) = insert_with_retry(&db, &signals).await
-        {
-            error!("Failed to store signal run {run_id}: {e}");
-            warnings.push(format!("results were not saved to the database: {e}"));
+        // Keep exactly this run's top N in the table: drop stocks that left
+        // it, re-rank the rest. A stock the run had no time for keeps its
+        // previous call.
+        let selected: Vec<(String, i64)> = stocks
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.coingecko_id.clone(), i as i64 + 1))
+            .collect();
+        if let Err(e) = db::finish_signal_run(&db, &selected).await {
+            error!("Failed to tidy xstock_signals after run {run_id}: {e}");
+            warnings.push(format!("old rows were not removed from the database: {e}"));
         }
 
         for w in &warnings {
@@ -414,36 +522,55 @@ impl SignalEngine {
         })
     }
 
-    /// News for every stock, in the same order as `stocks`. A failed or slow
-    /// call leaves that stock with no articles and adds a warning.
-    async fn fetch_news(
+    /// News and the stock quote for every stock, in the same order as
+    /// `stocks`: two Finnhub calls per stock, all at once. A failed or slow
+    /// call leaves that stock without news or a quote and adds a warning.
+    async fn fetch_finnhub(
         &self,
         stocks: &[XStockRecord],
         warnings: &mut Vec<String>,
-    ) -> Vec<Vec<NewsItem>> {
+    ) -> Vec<(Vec<NewsItem>, Option<StockQuote>)> {
         let (from, to) = kev::news_window(self.cfg.news_days);
         let mut set = JoinSet::new();
 
         for (i, r) in stocks.iter().enumerate() {
-            let news = self.news.clone();
+            let finnhub = self.finnhub.clone();
             let ticker = r.ticker.clone();
             set.spawn(async move {
-                let res = timeout(NEWS_TIMEOUT, news.fetch(&ticker, from, to)).await;
-                (i, ticker, res)
+                let (news, quote) = tokio::join!(
+                    timeout(NEWS_TIMEOUT, finnhub.fetch(&ticker, from, to)),
+                    timeout(NEWS_TIMEOUT, finnhub.quote(&ticker)),
+                );
+                (i, ticker, news, quote)
             });
         }
 
-        let mut out: Vec<Vec<NewsItem>> = vec![Vec::new(); stocks.len()];
+        let mut out: Vec<(Vec<NewsItem>, Option<StockQuote>)> = vec![(Vec::new(), None); stocks.len()];
         while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((i, _, Ok(Ok(items)))) => out[i] = items,
-                Ok((_, ticker, Ok(Err(e)))) => warnings.push(format!(
+            let (i, ticker, news, quote) = match joined {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("a Finnhub task failed: {e}"));
+                    continue;
+                }
+            };
+            match news {
+                Ok(Ok(items)) => out[i].0 = items,
+                Ok(Err(e)) => warnings.push(format!(
                     "news for {ticker} failed, classified without news: {e}"
                 )),
-                Ok((_, ticker, Err(_))) => warnings.push(format!(
+                Err(_) => warnings.push(format!(
                     "news for {ticker} timed out after {NEWS_TIMEOUT:?}, classified without news"
                 )),
-                Err(e) => warnings.push(format!("a news task failed: {e}")),
+            }
+            match quote {
+                Ok(Ok(q)) => out[i].1 = Some(q),
+                Ok(Err(e)) => warnings.push(format!(
+                    "stock quote for {ticker} failed, classified without it: {e}"
+                )),
+                Err(_) => warnings.push(format!(
+                    "stock quote for {ticker} timed out after {NEWS_TIMEOUT:?}"
+                )),
             }
         }
         out
@@ -478,6 +605,10 @@ impl SignalEngine {
             price_usd: record.cg_price_usd,
             change_24h_pct: record.cg_change_24h_pct,
             market_cap_usd: record.cg_market_cap_usd,
+            company_market_cap_usd: record.company_market_cap_usd,
+            stock_price_usd: brief.stock_price_usd,
+            gap_vs_stock_pct: brief.gap_vs_stock_pct,
+            avg_dollar_volume_usd: brief.avg_dollar_volume_usd,
             headlines: brief.headlines.clone(),
             probabilities: sig.probabilities,
             state: sig.state,
@@ -489,7 +620,8 @@ impl SignalEngine {
 }
 
 /// The poller writes the `xstocks` table every minute inside a transaction,
-/// so a write here can meet a busy database; try a few times before giving up.
+/// and the profile refresher writes too, so a write here can meet a busy
+/// database; try a few times before giving up.
 async fn insert_with_retry(db: &Database, signals: &[StoredSignal]) -> Result<(), turso::Error> {
     let mut attempt = 1;
     loop {

@@ -372,5 +372,11 @@ fn merge(stock: &XStock, us: &UsStock, token: &JupToken, mint: &str) -> XStockRe
         jup_is_verified: token.is_verified,
         jup_mint_authority_disabled: token.mint_authority_disabled,
         jup_freeze_authority_disabled: token.freeze_authority_disabled,
+
+        // Joined in from `company_profiles` when read from the database.
+        company_market_cap_usd: None,
+        company_industry: None,
+        avg_volume_10d_shares: None,
+        avg_volume_3m_shares: None,
     }
 }

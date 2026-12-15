@@ -1,18 +1,19 @@
 use crate::{
     gecko::XStockRecord,
     kev::{SentimentLabel, TradeAction},
+    profiles::CompanyProfile,
     signals::StoredSignal,
 };
 use turso::{Builder, Connection, Database, Row, Value, params};
 
 pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>> {
-    #[cfg(debug_assertions)]
+    // #[cfg(debug_assertions)]
     let db = Builder::new_local(path)
         .experimental_multiprocess_wal(true)
         .build()
         .await?;
-    #[cfg(not(debug_assertions))]
-    let db = Builder::new_local(path).build().await?;
+    // #[cfg(not(debug_assertions))]
+    // let db = Builder::new_local(path).build().await?;
 
     let conn = db.connect()?;
     conn.execute(
@@ -92,9 +93,11 @@ pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>>
         (),
     )
     .await?;
-    // Kev's buy / sell / neutral calls. History is kept: every run adds rows
-    // under its own run_id. No foreign key to `xstocks`, because the poller
-    // deletes stocks that stop passing its filters.
+    // Kev's buy / sell / neutral calls: ONE row per stock, the latest call,
+    // so `SELECT * ... ORDER BY rank` is the current list. A run overwrites
+    // each stock's row as it is classified and removes stocks that left the
+    // top N. No foreign key to `xstocks`, because the poller deletes stocks
+    // that stop passing its filters.
     conn.execute(
         "CREATE TABLE IF NOT EXISTS xstock_signals (
             id INTEGER PRIMARY KEY,
@@ -127,6 +130,14 @@ pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>>
         (),
     )
     .await?;
+    // Added after the first version of the table; ignore the error when the
+    // column already exists.
+    let _ = conn
+        .execute(
+            "ALTER TABLE xstock_signals ADD COLUMN company_market_cap_usd REAL",
+            (),
+        )
+        .await;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_xstock_signals_run ON xstock_signals (run_id)",
         (),
@@ -138,6 +149,51 @@ pub async fn init_db(path: &str) -> Result<Database, Box<dyn std::error::Error>>
         (),
     )
     .await?;
+    // Company profiles from Finnhub, keyed by the SEC ticker ("BRK-B"). This
+    // is where the real market cap used for ranking comes from. A row with a
+    // NULL market cap means Finnhub had no figure (funds, preferred shares).
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS company_profiles (
+            ticker TEXT PRIMARY KEY,
+            name TEXT,
+            industry TEXT,
+            currency TEXT,
+            market_cap_usd REAL,
+            shares_outstanding REAL,
+            updated_at INTEGER NOT NULL,
+            avg_volume_10d_shares REAL,
+            avg_volume_3m_shares REAL,
+            metric_updated_at INTEGER
+        )",
+        (),
+    )
+    .await?;
+    // Columns added after the first versions of these tables. Each ALTER
+    // fails harmlessly when the column already exists.
+    // Earlier versions kept every run's rows; keep only each stock's newest,
+    // then enforce one row per stock.
+    conn.execute(
+        "DELETE FROM xstock_signals
+         WHERE id NOT IN (SELECT MAX(id) FROM xstock_signals GROUP BY coingecko_id)",
+        (),
+    )
+    .await?;
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_xstock_signals_stock
+         ON xstock_signals (coingecko_id)",
+        (),
+    )
+    .await?;
+    for sql in [
+        "ALTER TABLE company_profiles ADD COLUMN avg_volume_10d_shares REAL",
+        "ALTER TABLE company_profiles ADD COLUMN avg_volume_3m_shares REAL",
+        "ALTER TABLE company_profiles ADD COLUMN metric_updated_at INTEGER",
+        "ALTER TABLE xstock_signals ADD COLUMN stock_price_usd REAL",
+        "ALTER TABLE xstock_signals ADD COLUMN gap_vs_stock_pct REAL",
+        "ALTER TABLE xstock_signals ADD COLUMN avg_dollar_volume_usd REAL",
+    ] {
+        let _ = conn.execute(sql, ()).await;
+    }
     Ok(db)
 }
 
@@ -434,18 +490,43 @@ fn row_to_record(row: &Row) -> Option<XStockRecord> {
         jup_is_verified: bool_at(row, 23),
         jup_mint_authority_disabled: bool_at(row, 24),
         jup_freeze_authority_disabled: bool_at(row, 25),
+        company_market_cap_usd: f64_at(row, 26),
+        company_industry: text_at(row, 27),
+        avg_volume_10d_shares: f64_at(row, 28),
+        avg_volume_3m_shares: f64_at(row, 29),
     })
 }
 
-/// Largest market cap first, rows with no market cap last. `IS NULL` rather
-/// than `NULLS LAST`, which not every SQLite-compatible engine parses.
-const ORDER_BY_MARKET_CAP: &str =
-    "ORDER BY cg_market_cap_usd IS NULL, cg_market_cap_usd DESC, ticker ASC";
+/// The xstocks columns prefixed with `x.`, then from `company_profiles`:
+/// market cap (26), industry (27), 10-day and 3-month average volume in
+/// shares (28, 29). For queries over `XSTOCK_FROM`.
+fn xstock_select() -> String {
+    let cols: Vec<String> = XSTOCK_COLUMNS
+        .split(',')
+        .map(|c| format!("x.{}", c.trim()))
+        .collect();
+    format!(
+        "{}, p.market_cap_usd, p.industry, p.avg_volume_10d_shares, p.avg_volume_3m_shares",
+        cols.join(", ")
+    )
+}
 
-/// Every stored stock, largest CoinGecko market cap first.
+const XSTOCK_FROM: &str = "xstocks x LEFT JOIN company_profiles p ON p.ticker = x.ticker";
+
+/// Largest COMPANY market cap first (Finnhub profile). Stocks with no company
+/// figure (funds, preferred shares, profiles not fetched yet) follow, ranked
+/// by token market cap. `IS NULL` rather than `NULLS LAST`, which not every
+/// SQLite-compatible engine parses.
+const ORDER_BY_MARKET_CAP: &str = "ORDER BY p.market_cap_usd IS NULL, p.market_cap_usd DESC,
+     x.cg_market_cap_usd IS NULL, x.cg_market_cap_usd DESC, x.ticker ASC";
+
+/// Every stored stock, largest company market cap first.
 pub async fn load_xstocks(db: &Database) -> Result<Vec<XStockRecord>, turso::Error> {
     let conn = db.connect()?;
-    let sql = format!("SELECT {XSTOCK_COLUMNS} FROM xstocks {ORDER_BY_MARKET_CAP}");
+    let sql = format!(
+        "SELECT {} FROM {XSTOCK_FROM} {ORDER_BY_MARKET_CAP}",
+        xstock_select()
+    );
     let mut rows = conn.query(&sql, ()).await?;
 
     let mut out = Vec::new();
@@ -457,17 +538,17 @@ pub async fn load_xstocks(db: &Database) -> Result<Vec<XStockRecord>, turso::Err
     Ok(out)
 }
 
-/// The `limit` stocks with the largest market cap, largest first.
-///
-/// Ranked on `cg_market_cap_usd`, the token's market cap across the venues
-/// CoinGecko tracks. To rank on onchain size instead, swap the column in
-/// `ORDER_BY_MARKET_CAP` for `jup_market_cap_usd`.
+/// The `limit` stocks with the largest company market cap, largest first.
+/// This is the ranking Kev's signal runs take their top stocks from.
 pub async fn get_ordered_stocks(
     db: &Database,
     limit: usize,
 ) -> Result<Vec<XStockRecord>, turso::Error> {
     let conn = db.connect()?;
-    let sql = format!("SELECT {XSTOCK_COLUMNS} FROM xstocks {ORDER_BY_MARKET_CAP} LIMIT ?1");
+    let sql = format!(
+        "SELECT {} FROM {XSTOCK_FROM} {ORDER_BY_MARKET_CAP} LIMIT ?1",
+        xstock_select()
+    );
     let mut rows = conn.query(&sql, params![limit as i64]).await?;
 
     let mut out = Vec::with_capacity(limit);
@@ -487,9 +568,10 @@ pub async fn load_xstock_by_ticker(
 ) -> Result<Option<XStockRecord>, turso::Error> {
     let conn = db.connect()?;
     let sql = format!(
-        "SELECT {XSTOCK_COLUMNS} FROM xstocks
-         WHERE ticker = ?1 COLLATE NOCASE
-         LIMIT 1"
+        "SELECT {} FROM {XSTOCK_FROM}
+         WHERE x.ticker = ?1 COLLATE NOCASE
+         LIMIT 1",
+        xstock_select()
     );
     let mut rows = conn.query(&sql, params![ticker.trim()]).await?;
 
@@ -506,9 +588,10 @@ pub async fn load_xstock_by_address(
 ) -> Result<Option<XStockRecord>, turso::Error> {
     let conn = db.connect()?;
     let sql = format!(
-        "SELECT {XSTOCK_COLUMNS} FROM xstocks
-         WHERE onchain_address = ?1
-         LIMIT 1"
+        "SELECT {} FROM {XSTOCK_FROM}
+         WHERE x.onchain_address = ?1
+         LIMIT 1",
+        xstock_select()
     );
     let mut rows = conn.query(&sql, params![address.trim()]).await?;
 
@@ -525,9 +608,10 @@ pub async fn load_xstock_by_address(
 const SIGNAL_COLUMNS: &str = "run_id, rank, coingecko_id, ticker, onchain_ticker, onchain_address,
      company_name, action, p_buy, p_sell, buy_threshold, neutral_margin, temperature,
      sentiment_score, sentiment_label, articles_scored, price_usd, change_24h_pct,
-     market_cap_usd, headlines, probabilities, state, model, elapsed_ms, created_at";
+     market_cap_usd, headlines, probabilities, state, model, elapsed_ms, created_at,
+     company_market_cap_usd, stock_price_usd, gap_vs_stock_pct, avg_dollar_volume_usd";
 
-/// Stores one run's signals in one transaction.
+/// Stores signals in one transaction, replacing each stock's previous row.
 pub async fn insert_signals(db: &Database, signals: &[StoredSignal]) -> Result<(), turso::Error> {
     let conn = db.connect()?;
     conn.execute("BEGIN", ()).await?;
@@ -556,10 +640,41 @@ async fn write_signals(conn: &Connection, signals: &[StoredSignal]) -> Result<()
                  company_name, action, p_buy, p_sell, buy_threshold, neutral_margin,
                  temperature, sentiment_score, sentiment_label, articles_scored,
                  price_usd, change_24h_pct, market_cap_usd, headlines, probabilities,
-                 state, model, elapsed_ms, created_at
+                 state, model, elapsed_ms, created_at, company_market_cap_usd,
+                 stock_price_usd, gap_vs_stock_pct, avg_dollar_volume_usd
              )
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+                     ?27, ?28, ?29)
+             ON CONFLICT(coingecko_id) DO UPDATE SET
+                 run_id = excluded.run_id,
+                 rank = excluded.rank,
+                 ticker = excluded.ticker,
+                 onchain_ticker = excluded.onchain_ticker,
+                 onchain_address = excluded.onchain_address,
+                 company_name = excluded.company_name,
+                 action = excluded.action,
+                 p_buy = excluded.p_buy,
+                 p_sell = excluded.p_sell,
+                 buy_threshold = excluded.buy_threshold,
+                 neutral_margin = excluded.neutral_margin,
+                 temperature = excluded.temperature,
+                 sentiment_score = excluded.sentiment_score,
+                 sentiment_label = excluded.sentiment_label,
+                 articles_scored = excluded.articles_scored,
+                 price_usd = excluded.price_usd,
+                 change_24h_pct = excluded.change_24h_pct,
+                 market_cap_usd = excluded.market_cap_usd,
+                 headlines = excluded.headlines,
+                 probabilities = excluded.probabilities,
+                 state = excluded.state,
+                 model = excluded.model,
+                 elapsed_ms = excluded.elapsed_ms,
+                 created_at = excluded.created_at,
+                 company_market_cap_usd = excluded.company_market_cap_usd,
+                 stock_price_usd = excluded.stock_price_usd,
+                 gap_vs_stock_pct = excluded.gap_vs_stock_pct,
+                 avg_dollar_volume_usd = excluded.avg_dollar_volume_usd",
             params![
                 s.run_id,
                 s.rank,
@@ -585,7 +700,11 @@ async fn write_signals(conn: &Connection, signals: &[StoredSignal]) -> Result<()
                 opt(s.state.as_deref()),
                 s.model.as_str(),
                 s.elapsed_ms,
-                s.created_at
+                s.created_at,
+                opt(s.company_market_cap_usd),
+                opt(s.stock_price_usd),
+                opt(s.gap_vs_stock_pct),
+                opt(s.avg_dollar_volume_usd)
             ],
         )
         .await?;
@@ -627,6 +746,10 @@ fn row_to_signal(row: &Row) -> Option<StoredSignal> {
         model: text_at(row, 22).unwrap_or_default(),
         elapsed_ms: i64_at(row, 23).unwrap_or_default(),
         created_at: i64_at(row, 24).unwrap_or_default(),
+        company_market_cap_usd: f64_at(row, 25),
+        stock_price_usd: f64_at(row, 26),
+        gap_vs_stock_pct: f64_at(row, 27),
+        avg_dollar_volume_usd: f64_at(row, 28),
     })
 }
 
@@ -640,48 +763,211 @@ async fn collect_signals(mut rows: turso::Rows) -> Result<Vec<StoredSignal>, tur
     Ok(out)
 }
 
-/// Every signal of the most recent run, largest market cap first. Empty when
-/// no run has been stored yet.
+/// The current signals, one per stock, largest company first. Empty until
+/// the first stock has been classified.
 pub async fn load_latest_signals(db: &Database) -> Result<Vec<StoredSignal>, turso::Error> {
     let conn = db.connect()?;
-    let latest = {
-        let mut rows = conn
-            .query("SELECT MAX(run_id) FROM xstock_signals", ())
-            .await?;
-        match rows.next().await? {
-            Some(row) => i64_at(&row, 0),
-            None => None,
-        }
-    };
-    let Some(run_id) = latest else {
-        return Ok(Vec::new());
-    };
-
-    let sql = format!(
-        "SELECT {SIGNAL_COLUMNS} FROM xstock_signals
-         WHERE run_id = ?1
-         ORDER BY rank ASC"
-    );
-    collect_signals(conn.query(&sql, params![run_id]).await?).await
+    let sql = format!("SELECT {SIGNAL_COLUMNS} FROM xstock_signals ORDER BY rank ASC");
+    collect_signals(conn.query(&sql, ()).await?).await
 }
 
-/// The latest `limit` signals for one underlying ticker, newest first.
+/// The current signal for one underlying ticker, if it has one.
 /// Matching is case-insensitive.
-pub async fn load_signals_for_ticker(
+pub async fn load_signal_for_ticker(
     db: &Database,
     ticker: &str,
-    limit: usize,
-) -> Result<Vec<StoredSignal>, turso::Error> {
+) -> Result<Option<StoredSignal>, turso::Error> {
     let conn = db.connect()?;
     let sql = format!(
         "SELECT {SIGNAL_COLUMNS} FROM xstock_signals
          WHERE ticker = ?1 COLLATE NOCASE
-         ORDER BY run_id DESC
-         LIMIT ?2"
+         LIMIT 1"
     );
-    collect_signals(
-        conn.query(&sql, params![ticker.trim(), limit as i64])
-            .await?,
+    Ok(
+        collect_signals(conn.query(&sql, params![ticker.trim()]).await?)
+            .await?
+            .into_iter()
+            .next(),
     )
-    .await
+}
+
+/// Ends a run: `selected` is this run's top N as `(coingecko_id, rank)`.
+/// Rows of stocks outside it are deleted, and every kept row gets its rank
+/// from this run, including stocks the run had no time for, which keep
+/// their previous call. One transaction.
+pub async fn finish_signal_run(
+    db: &Database,
+    selected: &[(String, i64)],
+) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute("BEGIN", ()).await?;
+
+    let result = async {
+        if selected.is_empty() {
+            conn.execute("DELETE FROM xstock_signals", ()).await?;
+            return Ok(());
+        }
+        let placeholders: Vec<String> = (1..=selected.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "DELETE FROM xstock_signals WHERE coingecko_id NOT IN ({})",
+            placeholders.join(", ")
+        );
+        let ids: Vec<Value> = selected
+            .iter()
+            .map(|(id, _)| Value::from(id.as_str()))
+            .collect();
+        conn.execute(&sql, ids).await?;
+
+        for (id, rank) in selected {
+            conn.execute(
+                "UPDATE xstock_signals SET rank = ?2 WHERE coingecko_id = ?1",
+                params![id.as_str(), *rank],
+            )
+            .await?;
+        }
+        Ok::<(), turso::Error>(())
+    }
+    .await;
+
+    match result {
+        Ok(()) => {
+            conn.execute("COMMIT", ()).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Company profiles (Finnhub), the source of the real market cap
+// ---------------------------------------------------------------------------
+
+pub async fn upsert_profile(db: &Database, p: &CompanyProfile) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "INSERT INTO company_profiles
+             (ticker, name, industry, currency, market_cap_usd, shares_outstanding, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(ticker) DO UPDATE SET
+             name = excluded.name,
+             industry = excluded.industry,
+             currency = excluded.currency,
+             market_cap_usd = excluded.market_cap_usd,
+             shares_outstanding = excluded.shares_outstanding,
+             updated_at = excluded.updated_at",
+        params![
+            p.ticker.as_str(),
+            opt(p.name.as_deref()),
+            opt(p.industry.as_deref()),
+            opt(p.currency.as_deref()),
+            opt(p.market_cap_usd),
+            opt(p.shares_outstanding),
+            p.updated_at
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Tickers in `xstocks` with no profile yet, or one older than `stale_before`
+/// (unix seconds). Missing ones come first, so a new stock is ranked soon.
+pub async fn tickers_needing_profile(
+    db: &Database,
+    stale_before: i64,
+) -> Result<Vec<String>, turso::Error> {
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT x.ticker FROM xstocks x
+             LEFT JOIN company_profiles p ON p.ticker = x.ticker
+             WHERE p.ticker IS NULL OR p.updated_at < ?1
+             ORDER BY p.ticker IS NOT NULL, x.ticker ASC",
+            params![stale_before],
+        )
+        .await?;
+
+    let mut out: Vec<String> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if let Some(t) = text_at(&row, 0)
+            && !out.contains(&t)
+        {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// How many stocks in `xstocks` have never had their profile checked. While
+/// this is above zero the market-cap ranking is incomplete.
+pub async fn count_missing_profiles(db: &Database) -> Result<i64, turso::Error> {
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT COUNT(*) FROM xstocks x
+             LEFT JOIN company_profiles p ON p.ticker = x.ticker
+             WHERE p.ticker IS NULL",
+            (),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(i64_at(&row, 0).unwrap_or_default()),
+        None => Ok(0),
+    }
+}
+
+/// Tickers whose average-volume figures are missing or older than
+/// `stale_before` (unix seconds). Only companies with a market cap: funds and
+/// preferred shares rank last anyway, so their volume is not worth a call.
+pub async fn tickers_needing_metric(
+    db: &Database,
+    stale_before: i64,
+) -> Result<Vec<String>, turso::Error> {
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT p.ticker FROM company_profiles p
+             JOIN xstocks x ON x.ticker = p.ticker
+             WHERE p.market_cap_usd IS NOT NULL
+               AND (p.metric_updated_at IS NULL OR p.metric_updated_at < ?1)
+             ORDER BY p.market_cap_usd DESC",
+            params![stale_before],
+        )
+        .await?;
+
+    let mut out: Vec<String> = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if let Some(t) = text_at(&row, 0)
+            && !out.contains(&t)
+        {
+            out.push(t);
+        }
+    }
+    Ok(out)
+}
+
+/// Stores a stock's average daily volume, in shares.
+pub async fn update_metric(
+    db: &Database,
+    ticker: &str,
+    avg_volume_10d_shares: Option<f64>,
+    avg_volume_3m_shares: Option<f64>,
+    updated_at: i64,
+) -> Result<(), turso::Error> {
+    let conn = db.connect()?;
+    conn.execute(
+        "UPDATE company_profiles
+         SET avg_volume_10d_shares = ?2, avg_volume_3m_shares = ?3, metric_updated_at = ?4
+         WHERE ticker = ?1",
+        params![
+            ticker,
+            opt(avg_volume_10d_shares),
+            opt(avg_volume_3m_shares),
+            updated_at
+        ],
+    )
+    .await?;
+    Ok(())
 }
