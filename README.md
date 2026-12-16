@@ -4,6 +4,23 @@
 
 This is the server code for Ask Malkia platform combining REST API, stocks fetching and filtering and scoring using System1 LLM (Kev 0.8B).
 
+Using chatbot style LLMs like chatgpt or claude is unnecessary because the server never interfaces with them and due to their prefill, input and output token generation, they are quite slow in their decision making, that's why we swapped them with a System1 LLM style that is able to classify based on sentiment in a few milliseconds.
+
+Kev 0.8B was chosen due to it's open source permissive license and light on resources capable of being fast on low power hardware.
+
+The pipeline is simple
+1. coin gecko get xStocks
+2. Check listed with SEC
+3. Check if they are tradable on jupiter
+4. The ones tradable, get their mint address from coin gecko
+5. get their company news from Finnhub
+6. Send that information to System1 LLM and store the results in DB
+7. Seeker clients fetch that info from the DB and display it to a user
+8. User decided to buy or sell the stocks on Solana
+9. User signs a transaction and the transaction is final
+
+Currently only US stocks are supported but can expand to other markets, RWAs, forex like USD/EUR.
+
 Client code for Seeker can be found at [Ask Malkia Client](https://github.com/AskMalkia/Clients)
 
 ## Gotchas
